@@ -4,7 +4,6 @@ import json
 import time
 import random
 import logging
-import asyncio
 import re
 import traceback
 from pathlib import Path
@@ -48,7 +47,6 @@ sys.excepthook = log_uncaught_exception
 # ----------------------------
 
 # Third-party
-import nest_asyncio
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QPushButton, QLabel, QTextEdit, QPlainTextEdit, QProgressBar, 
@@ -60,9 +58,7 @@ from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QMutex, QMutexLocker, QSize, QTimer, QDate, QTime, QDateTime
 )
 from PyQt6.QtGui import QFont, QIcon, QColor, QPalette
-from pyrogram import Client, errors
-from pyrogram.enums import ParseMode, ChatType, ChatMemberStatus
-from pyrogram.raw.functions.messages import GetDialogFilters
+from tdlib_client import Client, FloodWait, PeerFlood, UncertainDelivery, account_session_name, client_for_account
 from bs4 import BeautifulSoup
 from filelock import FileLock, Timeout
 
@@ -73,9 +69,6 @@ from broadcast_state import BroadcastState
 from client_utils import normalize_recipient
 from script_manager import list_scripts, load_script, save_script, delete_script
 from PyQt6.QtWidgets import QInputDialog
-
-# Initialize async
-nest_asyncio.apply()
 
 # --- Logging setup ---
 logging.basicConfig(
@@ -108,77 +101,9 @@ def _log_debug(message: str, data: dict = None, location: str = "", hypothesis_i
     except Exception as e:
         print(f"DEBUG LOG FAIL: {e} - {message}")
 
-def open_client(session_name: str, api_id: Union[int, str], api_hash: str,
-                retries: int = 5, start_client: bool = True, just_instance: bool = False) -> Client:
-    _log_debug("open_client: start", {"session": session_name, "start_client": start_client, "just_instance": just_instance}, "open_client", "H1")
-    lock_path = f"{session_name}.lock"
-    for attempt in range(retries):
-        lock = None
-        cli = None
-        try:
-            lock = FileLock(lock_path)
-            lock.acquire(timeout=10)
-            
-            cli = Client(session_name, int(api_id), api_hash)
-            
-            if just_instance:
-                pass
-            elif start_client:
-                try:
-                    loop = asyncio.get_running_loop()
-                    if loop.is_running():
-                         pass
-                    else:
-                        cli.start()
-                except RuntimeError:
-                    cli.start()
-            else:
-                cli.connect()
+def _dbg(msg):
+    logging.debug(msg)
 
-            cli._file_lock = lock
-            return cli
-        except Exception as exc:
-            if cli:
-                try:
-                    if cli.is_connected:
-                        cli.terminate() if hasattr(cli, 'terminate') else cli.disconnect()
-                except:
-                    pass
-            if lock:
-                try:
-                    lock.release()
-                except:
-                    pass
-            
-            if isinstance(exc, Timeout):
-                holder_pid = "unknown"
-                try:
-                    if os.path.exists(lock_path):
-                        with open(lock_path, 'r') as f:
-                            holder_pid = f.read().strip()
-                except: pass
-                
-                if str(holder_pid) == str(os.getpid()):
-                     raise RuntimeError(f"Deadlock: Session locked by current process ({holder_pid})")
-
-            if "database is locked" in str(exc).lower():
-                time.sleep(random.uniform(0.5, 1.5))
-                continue
-            raise
-
-    raise RuntimeError("Failed to open client due to persistent database lock")
-
-def _dbg(msg: str):
-    try:
-        log_path = Path.home() / 'Desktop' / 'tgflow_mini_debug.log'
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open('a', encoding='utf-8') as _f:
-            ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            _f.write(f"{ts} | {msg}\n")
-    except Exception:
-        pass
-
-# --- Workers ---
 
 class ChatListWorker(QThread):
     partial = pyqtSignal(list)
@@ -192,49 +117,31 @@ class ChatListWorker(QThread):
         self.batch_size = batch_size
 
     def run(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         cli = None
         try:
-            session_name = self.account_data['session_name']
-            api_id = self.account_data['api_id']
-            api_hash = self.account_data['api_hash']
+            cli = client_for_account(self.account_data)
             
-            cli = open_client(session_name, api_id, api_hash, start_client=False)
-            
-            async def _collect_progressive():
-                if not cli.is_connected:
-                    await cli.start()
-                me = await cli.get_me()
-
-                try:
-                    filters = await cli.invoke(GetDialogFilters())
-                    folder_list = []
-                    for f in filters:
-                        if hasattr(f, 'title'):
-                            folder_list.append({
-                                'title': getattr(f, 'title', 'Untitled'),
-                                'filter_obj': f
-                            })
-                    self.folders_signal.emit(folder_list)
-                except Exception:
-                    self.folders_signal.emit([])
-
-                batch_dialogs = []
-                async for d in cli.get_dialogs():
-                    batch_dialogs.append(d)
-                    if len(batch_dialogs) >= self.batch_size:
-                        chats_partial = self._dialogs_to_chats(cli, me.id, batch_dialogs)
-                        if chats_partial:
-                            self.partial.emit(chats_partial)
-                        batch_dialogs = []
-                
-                if batch_dialogs:
-                    chats_partial = self._dialogs_to_chats(cli, me.id, batch_dialogs)
-                    if chats_partial:
-                        self.partial.emit(chats_partial)
-
-            loop.run_until_complete(_collect_progressive())
+            cli.cancelled = self.isInterruptionRequested
+            cli.start()
+            me = cli.get_me()
+            folders = []
+            folder_dialogs = {}
+            for folder in cli.folders:
+                dialogs = list(cli.get_dialogs(folder['id']))
+                folder_dialogs.update({dialog.chat.id: dialog for dialog in dialogs})
+                ids = {dialog.chat.id for dialog in dialogs}
+                folders.append({'title': folder['name']['text']['text'], 'chat_ids': ids})
+            self.folders_signal.emit(folders)
+            batch = []
+            for dialog in cli.get_dialogs():
+                folder_dialogs.pop(dialog.chat.id, None)
+                batch.append(dialog)
+                if len(batch) >= self.batch_size:
+                    self.partial.emit(self._dialogs_to_chats(cli, me.id, batch))
+                    batch = []
+            batch.extend(folder_dialogs.values())
+            if batch:
+                self.partial.emit(self._dialogs_to_chats(cli, me.id, batch))
             self.success.emit([])
 
         except Exception as e:
@@ -247,14 +154,6 @@ class ChatListWorker(QThread):
                 except Exception:
                     try: cli.disconnect() 
                     except: pass
-                
-                if hasattr(cli, "_file_lock"):
-                    try: cli._file_lock.release()
-                    except: pass
-
-            try:
-                loop.close()
-            except: pass
 
     def _dialogs_to_chats(self, cli: Client, my_id: int, dialogs: list) -> list[dict]:
         chats = []
@@ -272,7 +171,7 @@ class ChatListWorker(QThread):
                     'id': ch.id,
                     'title': title,
                     'username': username,
-                    'type': str(getattr(ch.type, 'name', 'UNKNOWN')),
+                    'type': ch.type.value,
                     'address': address
                 })
             except Exception:
@@ -291,11 +190,14 @@ class MiniBroadcastWorker(QThread):
                  scheduled_time: Optional[datetime] = None):
         super().__init__()
         self.accounts_info = accounts_info
+        names = [account['name'] for account in accounts_info]
+        if len(set(names)) != len(names):
+            raise ValueError('Account names must be unique within a queue')
         self.message = html_to_telegram(message)
         self.delay_min = delay_min
         self.delay_max = delay_max
         self.disable_preview = disable_preview
-        self.media_files = media_files or []
+        self.media_files = list(media_files or [])
         self.scheduled_time = scheduled_time
         self._stop_requested = False
         self.session_id = None
@@ -312,6 +214,7 @@ class MiniBroadcastWorker(QThread):
     def run(self):
         print("DEBUG: Thread started")
         self._broadcast_lock = None
+        state_ready = False
         try:
             try:
                 self._broadcast_lock = FileLock(str(USER_DATA_DIR / 'broadcast.lock'))
@@ -320,7 +223,6 @@ class MiniBroadcastWorker(QThread):
             except Timeout:
                 print("DEBUG: Lock timeout")
                 self.log.emit("<span style='color:red'>❌ Рассылка уже запущена</span>")
-                self.finished_signal.emit()
                 return
 
             self.progress.emit(0, "Запуск...")
@@ -331,8 +233,8 @@ class MiniBroadcastWorker(QThread):
             now_utc = datetime.now(timezone.utc)
             
             if current_schedule_dt:
-                if current_schedule_dt <= now_utc:
-                     current_schedule_dt = now_utc + timedelta(seconds=10)
+                if current_schedule_dt <= now_utc and self.broadcast_state is None:
+                    raise ValueError('Scheduled time has passed')
             
             if current_schedule_dt:
                  self.log.emit(f"📅 <b>Режим планирования</b>: старт {current_schedule_dt.strftime('%d.%m.%Y %H:%M:%S')}")
@@ -340,7 +242,22 @@ class MiniBroadcastWorker(QThread):
                  self.log.emit("<b>🚀 Запуск рассылки по чатам...</b>")
             # -----------------------------------
 
-            self._init_state()
+            if self.broadcast_state is None:
+                self._init_state()
+                if current_schedule_dt:
+                    wave_count = max((len(account['recipients']) for account in self.accounts_info), default=0)
+                    plan = []
+                    planned = current_schedule_dt
+                    for _ in range(wave_count):
+                        plan.append(planned.isoformat())
+                        planned += timedelta(seconds=random.uniform(self.delay_min, self.delay_max))
+                    self.broadcast_state.options['wave_times'] = plan
+            existing = BroadcastState.load(self.session_id)
+            if existing:
+                self.broadcast_state = existing
+                self.failed_accounts.update(existing.failed_accounts)
+            self.broadcast_state.save()
+            state_ready = True
             
             # Init locks for this run
             for acc in self.accounts_info:
@@ -351,7 +268,6 @@ class MiniBroadcastWorker(QThread):
             
             if max_messages == 0:
                 self.log.emit("<span style='color:orange'>❗ Нет получателей</span>")
-                self.finished_signal.emit()
                 return
 
             print("DEBUG: Max messages:", max_messages)
@@ -361,6 +277,7 @@ class MiniBroadcastWorker(QThread):
                 pct = int((wave_idx / max_messages) * 100)
                 
                 if current_schedule_dt:
+                    current_schedule_dt = datetime.fromisoformat(self.broadcast_state.options['wave_times'][wave_idx])
                     self.progress.emit(pct, f"Планирование {wave_idx + 1}/{max_messages}")
                     self.log.emit(f"<b>📅 Планирование волны {wave_idx + 1}/{max_messages} на {current_schedule_dt.strftime('%H:%M:%S')}</b>")
                 else:
@@ -374,7 +291,6 @@ class MiniBroadcastWorker(QThread):
                 
                 if wave_idx < max_messages - 1:
                     if self.scheduled_time:
-                         current_schedule_dt += timedelta(seconds=delay)
                          safe_wait = random.uniform(2.0, 4.0)
                          self.log.emit(f"⏳ Пауза {safe_wait:.1f}с перед планированием следующей...")
                          self._wait(safe_wait)
@@ -390,7 +306,7 @@ class MiniBroadcastWorker(QThread):
             import traceback
             traceback.print_exc()
         finally:
-            if self.broadcast_state:
+            if state_ready and self._broadcast_lock.is_locked:
                 try: self.broadcast_state.save()
                 except: pass
             self._cleanup_clients()
@@ -407,6 +323,7 @@ class MiniBroadcastWorker(QThread):
             accounts_info=self.accounts_info,
             message=self.message
         )
+        self.broadcast_state.options = {'kind': 'mini', 'media_files': self.media_files, 'delay_min': self.delay_min, 'delay_max': self.delay_max, 'disable_preview': self.disable_preview, 'schedule': self.scheduled_time.isoformat() if self.scheduled_time else None}
         self.log.emit(f"Session ID: {self.session_id}")
 
     def _wait(self, seconds: float):
@@ -425,9 +342,13 @@ class MiniBroadcastWorker(QThread):
             try:
                 sess_path = Path(data['session_name'])
                 sess_path.parent.mkdir(parents=True, exist_ok=True)
-                cli = open_client(data['session_name'], data['api_id'], data['api_hash'])
+                cli = client_for_account(data)
+                cli.cancelled = lambda: self._stop_requested
+                cli.start()
                 self.active_clients[name] = cli
                 return cli
+            except (FloodWait, PeerFlood):
+                raise
             except Exception as e:
                 self.log.emit(f"<span style='color:red'>{name}: Не удалось открыть клиент: {e}</span>")
                 self.failed_accounts.add(name)
@@ -436,11 +357,9 @@ class MiniBroadcastWorker(QThread):
     def _cleanup_clients(self):
         for name, cli in self.active_clients.items():
             try:
-                if hasattr(cli, 'stop'): cli.stop()
-                elif hasattr(cli, 'disconnect'): cli.disconnect()
-                if hasattr(cli, '_file_lock'):
-                    cli._file_lock.release()
-            except: pass
+                cli.stop()
+            except Exception as error:
+                self.log.emit(f'{name}: {error}')
         self.active_clients.clear()
 
     def _send_wave(self, wave_idx, schedule_dt=None):
@@ -457,128 +376,45 @@ class MiniBroadcastWorker(QThread):
             recipient = acc['recipients'][wave_idx]
             self._send_single(name, acc, recipient, wave_idx, schedule_dt=schedule_dt)
             if i < len(active_list) - 1:
-                time.sleep(3.0)
+                self._wait(3.0)
 
     def _humanize_error(self, error_text: str) -> str:
         # Simplified for brevity
         return str(error_text)
 
     def _send_single(self, name, acc_data, recipient, wave_idx, schedule_dt=None):
+        if self._stop_requested:
+            return
+        if self.broadcast_state.is_attempted(name, str(recipient)):
+            return
         try:
-            chat_id = recipient
-            if isinstance(chat_id, str):
-                if chat_id.lstrip('-').isdigit():
-                     chat_id = int(chat_id)
             client = self._get_client(name, acc_data)
-            if not client: return
-            
-            try:
-                if not client.get_me():
-                    raise Exception("Not authorized")
-            except Exception as e:
-                self.log.emit(f"<span style='color:red'>{name}: Ошибка авторизации: {e}</span>")
-                self.failed_accounts.add(name)
+            if not client:
                 return
+            client.cancelled = lambda: self._stop_requested
+            if not self.broadcast_state.begin_attempt(name, str(recipient)):
+                return
+            from delivery import send_recipient
+            send_recipient(client, recipient, self.message, self.media_files, schedule_dt, self.disable_preview,
+                           flood_wait_limit=59, wait=self._wait)
+            self.broadcast_state.mark_message_sent(name, str(recipient), wave_idx)
+            self.broadcast_state.save()
+            self.sent_ok += 1
+            self.log.emit(f"{name} → {recipient}: ✅")
+        except FloodWait as error:
+            self.failed_accounts.add(name)
+            if not getattr(error, 'partial_delivery', False):
+                self.broadcast_state.release_rejected_attempt(name, str(recipient))
+            self.log.emit(f"{name}: {error}")
+        except (PeerFlood, UncertainDelivery) as error:
+            self.failed_accounts.add(name)
+            if isinstance(error, PeerFlood):
+                self.broadcast_state.mark_account_failed(name)
+                self.broadcast_state.save()
+            self.log.emit(f"{name}: {error}")
+        except Exception as error:
+            self.log.emit(f"{name} → {recipient}: {error}")
 
-            # Отправка медиа (если выбрано)
-            media_sent_count = 0
-            caption_too_long = len(self.message) > 1024
-            
-            if self.media_files:
-                for i, path in enumerate(self.media_files):
-                    try:
-                        # Подпись добавляем только к первому файлу и если она помещается
-                        current_caption = None
-                        if i == 0 and not caption_too_long:
-                            current_caption = self.message
-
-                        ext = os.path.splitext(path)[1].lower()
-                        if ext in ('.jpg', '.jpeg', '.png', '.webp'):
-                            client.send_photo(chat_id=chat_id, photo=path, caption=current_caption, parse_mode=ParseMode.HTML, schedule_date=schedule_dt)
-                        elif ext in ('.mp4', '.mov', '.mkv'):
-                            client.send_video(chat_id=chat_id, video=path, caption=current_caption, parse_mode=ParseMode.HTML, schedule_date=schedule_dt)
-                        else:
-                            client.send_document(chat_id=chat_id, document=path, caption=current_caption, parse_mode=ParseMode.HTML, schedule_date=schedule_dt)
-                        
-                        media_sent_count += 1
-                        
-                        # Короткая пауза между файлами, если их несколько
-                        if len(self.media_files) > 1:
-                            time.sleep(0.5)
-
-                    except Exception as m_err:
-                        self.log.emit(f"<span style='color:orange'>{name} -> медиа {os.path.basename(path)}: {m_err}</span>")
-
-                # Если подпись была слишком длинной, отправляем текст отдельным сообщением
-                if caption_too_long and self.message.strip():
-                    client.send_message(
-                        chat_id=chat_id, 
-                        text=self.message, 
-                        parse_mode=ParseMode.HTML, 
-                        disable_web_page_preview=self.disable_preview,
-                        schedule_date=schedule_dt
-                    )
-                    status_prefix = "✅ Текст (отдельно)" if not schedule_dt else f"✅ Текст запланирован ({schedule_dt.strftime('%H:%M')})"
-                    self.log.emit(f"{name} -> {recipient}: {status_prefix}")
-                    self.sent_ok += 1
-                elif media_sent_count > 0:
-                    # Если медиа отправлены и текст был в подписи (или его не было)
-                    status_prefix = "✅ Медиа отправлено" if not schedule_dt else f"✅ Медиа запланировано ({schedule_dt.strftime('%H:%M')})"
-                    self.log.emit(f"{name} -> {recipient}: {status_prefix}")
-                    self.sent_ok += 1
-                elif media_sent_count == 0 and self.message.strip():
-                     # Если медиа были, но не отправились, пробуем отправить текст
-                    client.send_message(
-                        chat_id=chat_id,
-                        text=self.message,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=self.disable_preview,
-                        schedule_date=schedule_dt
-                    )
-                    status_msg = "✅ Отправлено (текст)"
-                    if schedule_dt:
-                        status_msg = f"✅ Запланировано ({schedule_dt.strftime('%H:%M')})"
-                    self.log.emit(f"{name} -> {recipient}: {status_msg}")
-                    self.sent_ok += 1
-
-                if self.broadcast_state:
-                    self.broadcast_state.mark_message_sent(name, str(recipient), wave_idx)
-
-            # Если медиа файлов не было вообще, отправляем просто текст
-            elif self.message.strip():
-                client.send_message(
-                    chat_id=chat_id,
-                    text=self.message,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=self.disable_preview,
-                    schedule_date=schedule_dt
-                )
-                
-                status_msg = "✅ Отправлено"
-                if schedule_dt:
-                    status_msg = f"✅ Запланировано ({schedule_dt.strftime('%H:%M')})"
-                    
-                self.log.emit(f"{name} -> {recipient}: {status_msg}")
-                self.sent_ok += 1
-                if self.broadcast_state:
-                    self.broadcast_state.mark_message_sent(name, str(recipient), wave_idx)
-
-        except errors.FloodWait as e:
-            self.log.emit(f"<span style='color:orange'>{name}: ⏳ FloodWait {e.value}s</span>")
-            if e.value < 60:
-                time.sleep(e.value)
-                try:
-                    client.send_message(chat_id=chat_id, text=self.message, parse_mode=ParseMode.HTML, disable_web_page_preview=self.disable_preview)
-                    self.log.emit(f"{name} -> {recipient}: ✅ Отправлено (после ожидания)")
-                except Exception:
-                    self.log.emit(f"<span style='color:red'>{name} -> {recipient}: ❌ Ошибка после ожидания</span>")
-            else:
-                self.failed_accounts.add(name)
-        except Exception as e:
-            self.log.emit(f"<span style='color:red'>{name} -> {recipient}: {e}</span>")
-
-
-# --- Dialogs ---
 
 class ChatPickerDialog(QDialog):
     def __init__(self, parent, account_name: str, chats: list[dict], folders: list[dict] = None, initial_ids: set = None):
@@ -670,85 +506,40 @@ class ChatPickerDialog(QDialog):
                 self.selected_ids.discard(cid)
 
     def on_folder_changed(self):
-        idx = self.folder_combo.currentIndex()
-        folder_data = self.folder_combo.currentData()
         self.save_selection()
-        
-        if not folder_data:
-            self.current_chats_view = self.chats
-        else:
-            f_obj = folder_data.get('filter_obj')
-            if not f_obj:
-                self.current_chats_view = self.chats
-            else:
-                filtered = []
-                inc_contacts = getattr(f_obj, 'include_contacts', False)
-                inc_non_contacts = getattr(f_obj, 'include_non_contacts', False)
-                inc_groups = getattr(f_obj, 'include_groups', False)
-                inc_channels = getattr(f_obj, 'include_broadcasts', False)
-                inc_bots = getattr(f_obj, 'include_bots', False)
-                
-                include_ids = set()
-                exclude_ids = set()
-                
-                for p in getattr(f_obj, 'include_peers', []) or []:
-                    if hasattr(p, 'user_id'): include_ids.add(p.user_id)
-                    elif hasattr(p, 'chat_id'): include_ids.add(-int(p.chat_id))
-                    elif hasattr(p, 'channel_id'): include_ids.add(int(f"-100{p.channel_id}"))
-                
-                for p in getattr(f_obj, 'exclude_peers', []) or []:
-                    if hasattr(p, 'user_id'): exclude_ids.add(p.user_id)
-                    elif hasattr(p, 'chat_id'): exclude_ids.add(-int(p.chat_id))
-                    elif hasattr(p, 'channel_id'): exclude_ids.add(int(f"-100{p.channel_id}"))
-
-                for c in self.chats:
-                    cid = c['id']
-                    ctype = c['type'] 
-                    if cid in exclude_ids: continue
-                    if cid in include_ids:
-                        filtered.append(c)
-                        continue
-                        
-                    match = False
-                    if ctype == 'private':
-                        if inc_non_contacts: match = True
-                        if inc_contacts: match = True 
-                        if getattr(c, 'is_bot', False) and inc_bots: match = True
-                    elif ctype in ('group', 'supergroup') and inc_groups:
-                        match = True
-                    elif ctype == 'channel' and inc_channels:
-                        match = True
-                    if match:
-                        filtered.append(c)
-                self.current_chats_view = filtered
+        folder = self.folder_combo.currentData()
+        self.current_chats_view = self.chats if not folder else [chat for chat in self.chats if chat['id'] in folder['chat_ids']]
         self.filter_list(self.search_input.text())
 
     def filter_list(self, text):
         self.save_selection()
         text = text.lower()
-        exclude_chan = self.filter_channels.isChecked()
-        show_groups = self.filter_groups.isChecked()
-        show_users = self.filter_users.isChecked()
         
         final_list = []
         for c in self.current_chats_view:
             if text and (text not in c['title'].lower() and text not in c['address'].lower()):
                 continue
-            t = c['type']
-            if t == 'channel' and exclude_chan: continue
-            if t in ('group', 'supergroup') and not show_groups: continue
-            if t == 'private' and not show_users: continue
+            if not self.type_allowed(c):
+                continue
             final_list.append(c)
         self.populate(final_list)
+
+    def type_allowed(self, chat):
+        kind = chat['type']
+        if kind == 'channel':
+            return not self.filter_channels.isChecked()
+        if kind in ('group', 'supergroup'):
+            return self.filter_groups.isChecked()
+        return self.filter_users.isChecked()
 
     def populate(self, items):
         self.list_widget.clear()
         for c in items:
             item = QListWidgetItem(f"{c['title']} ({c['address']})")
             item.setData(Qt.ItemDataRole.UserRole, c)
+            self.list_widget.addItem(item)
             if c['id'] in self.selected_ids:
                 item.setSelected(True)
-            self.list_widget.addItem(item)
         self.count_lbl.setText(f"Видимых чатов: {len(items)}")
 
     def select_all_visible(self):
@@ -764,7 +555,7 @@ class ChatPickerDialog(QDialog):
         self.save_selection()
         self.selected_chats = []
         for c in self.chats:
-            if c['id'] in self.selected_ids:
+            if c['id'] in self.selected_ids and self.type_allowed(c):
                 self.selected_chats.append(c)
         super().accept()
 
@@ -1154,26 +945,34 @@ class MiniBroadcastWidget(QWidget):
                 QMessageBox.warning(self, "Ошибка", f"Не удалось удалить скрипт: {e}")
 
     def load_accounts(self):
+        if self.worker and self.worker.isRunning():
+            return
+        if self.chat_worker and self.chat_worker.isRunning():
+            return
         try:
             acc_path = USER_DATA_DIR / 'accounts.json'
-            if not acc_path.exists():
-                self.log("Файл accounts.json не найден.")
+            if acc_path.exists():
+                with acc_path.open(encoding='utf-8') as file:
+                    accounts = json.load(file)
+            else:
+                accounts = []
+            for account in accounts:
+                account['session_name'] = account_session_name(account)
+            if accounts == self.accounts_data:
                 return
-                
-            with open(acc_path, 'r', encoding='utf-8') as f:
-                self.accounts_data = json.load(f)
-            
+            self.accounts_data = accounts
+            self.account_chats_cache.clear()
+            self.account_folders_cache.clear()
+            self.selected_recipients_map.clear()
             while self.accounts_layout.count():
                 child = self.accounts_layout.takeAt(0)
-                if child.widget(): child.widget().deleteLater()
-
-            for acc in self.accounts_data:
-                self.add_account_row(acc)
-                
+                if child.widget():
+                    child.widget().deleteLater()
+            for account in accounts:
+                self.add_account_row(account)
             self.accounts_layout.addStretch()
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось загрузить аккаунты: {e}")
+        except Exception as error:
+            QMessageBox.critical(self, 'Ошибка', f'Не удалось загрузить аккаунты: {error}')
 
     def add_account_row(self, acc):
         row_widget = QWidget()
@@ -1207,10 +1006,11 @@ class MiniBroadcastWidget(QWidget):
     def open_chat_picker(self, acc, cb_widget):
         session_name = acc.get('session_name')
         if not session_name:
-            clean_phone = acc['phone'].replace('+', '').replace(' ', '')
-            session_name = str(user_file('sessions', clean_phone))
+            session_name = account_session_name(acc)
             acc['session_name'] = session_name
             
+        if getattr(self, 'chat_worker', None) and self.chat_worker.isRunning():
+            return
         if session_name in self.account_chats_cache:
             self.show_picker(acc, self.account_chats_cache[session_name], self.account_folders_cache.get(session_name), cb_widget)
         else:
@@ -1245,18 +1045,18 @@ class MiniBroadcastWidget(QWidget):
         QMessageBox.warning(self, "Ошибка", f"Не удалось загрузить чаты: {err}")
 
     def show_picker(self, acc, chats, folders, cb_widget):
-        saved_recipients = self.selected_recipients_map.get(acc['name'], [])
+        saved_recipients = self.selected_recipients_map.get(acc.get('session_name'), [])
         initial_ids = set()
         if saved_recipients:
             for c in chats:
-                if c['address'] in saved_recipients:
+                if str(c['id']) in saved_recipients or c['address'] in saved_recipients:
                     initial_ids.add(c['id'])
         
         dlg = ChatPickerDialog(self, acc['name'], chats, folders, initial_ids=initial_ids)
         if dlg.exec():
             selected = dlg.selected_chats
-            recipients = [c['address'] for c in selected] 
-            self.selected_recipients_map[acc['name']] = recipients
+            recipients = [str(c['id']) for c in selected]
+            self.selected_recipients_map[acc['session_name']] = recipients
             
             count = len(recipients)
             if count > 0:
@@ -1305,8 +1105,8 @@ class MiniBroadcastWidget(QWidget):
             if not w: continue
             cb = w.findChild(QCheckBox)
             if cb and cb.isChecked():
-                acc = cb.account_data
-                recipients = self.selected_recipients_map.get(acc['name'], [])
+                acc = dict(cb.account_data)
+                recipients = self.selected_recipients_map.get(acc.get('session_name'), [])
                 if recipients:
                     acc['recipients'] = recipients
                     accounts_info.append(acc)
@@ -1385,6 +1185,11 @@ class MiniBroadcastWidget(QWidget):
         self.log_view.clear()
         print("DEBUG: UI Updated, initializing worker")
         
+        if len({account['name'] for account in accounts_info}) != len(accounts_info):
+            QMessageBox.warning(self, 'Ошибка', 'Имена аккаунтов в очереди должны быть уникальными')
+            self.start_btn.setEnabled(True)
+            self.stop_btn.setEnabled(False)
+            return
         self.worker = MiniBroadcastWorker(
             accounts_info, message, 
             delay_min=d_min, delay_max=d_max, 
@@ -1395,7 +1200,7 @@ class MiniBroadcastWidget(QWidget):
         print("DEBUG: Worker initialized")
         self.worker.log.connect(self.log)
         self.worker.progress.connect(self.update_progress)
-        self.worker.finished_signal.connect(self.on_finished)
+        self.worker.finished.connect(self.on_finished)
         print("DEBUG: Signals connected, starting worker")
         self.worker.start()
         print("DEBUG: Worker started")
@@ -1410,11 +1215,24 @@ class MiniBroadcastWidget(QWidget):
             self.log("Остановка...")
             self.stop_btn.setEnabled(False)
 
+    def shutdown(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            if not self.worker.wait(35000):
+                return False
+        chat_worker = getattr(self, 'chat_worker', None)
+        if chat_worker and chat_worker.isRunning():
+            chat_worker.requestInterruption()
+            if not chat_worker.wait(35000):
+                return False
+        return True
+
     def on_finished(self):
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.log("--- Завершено ---")
         self.worker = None
+        self.load_accounts()
 
 # Wrapper for standalone run
 class MiniBroadcastApp(QMainWindow):
@@ -1437,6 +1255,13 @@ class MiniBroadcastApp(QMainWindow):
         
         self.widget = MiniBroadcastWidget()
         self.setCentralWidget(self.widget)
+
+    def closeEvent(self, event):
+        if self.widget.shutdown():
+            event.accept()
+        else:
+            event.ignore()
+
 
 def main():
     try:

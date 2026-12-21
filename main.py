@@ -1,16 +1,14 @@
 import sys
 import os
 import json
-import asyncio
+from itertools import islice
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                             QHBoxLayout, QPushButton, QLabel, QLineEdit, QDateEdit, QTimeEdit, QToolButton,
                             QTextEdit, QMessageBox, QTabWidget, QDialog, QListWidget, QListWidgetItem, QInputDialog, QComboBox, QScrollArea, QCheckBox, QProgressBar, QFormLayout)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot, QMutex, QMutexLocker, QTimer, QEventLoop, QDate, QTime, QEvent, QObject
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import QAbstractSpinBox, QSizePolicy
-import nest_asyncio
-from pyrogram import Client, errors
-from pyrogram.enums import ParseMode, ChatType, ChatMemberStatus
+from tdlib_client import Client, ChatType, ChatMemberStatus, FloodWait, PeerFlood, RPCError, UncertainDelivery, account_api_hash, store_account_api_hash, account_session_name, client_for_account, verify_user_identity
 import logging
 from PyQt6 import sip, QtCore
 from script_manager import list_scripts, load_script, save_script, delete_script
@@ -23,7 +21,7 @@ import re
 from bs4 import BeautifulSoup
 from pathlib import Path
 import app_paths  # ensure USER_DATA_DIR is resolved early
-from app_paths import USER_DATA_DIR, user_file
+from app_paths import USER_DATA_DIR, user_file, atomic_json
 from filelock import FileLock, Timeout
 from typing import Optional, Dict, Union
 
@@ -52,8 +50,6 @@ except ImportError:
     else:
         print("Предупреждение: pytz не установлен, но zoneinfo доступен")
     pytz = None
-
-nest_asyncio.apply()
 
 # ─── Настройка рабочей директории ────────────────────────────────────────────
 # Все файлы, которые приложение создаёт (auth.log, accounts.json, sessions …)
@@ -87,87 +83,6 @@ def contains_url(text: str) -> bool:
     if not text:
         return False
     return bool(URL_RE.search(text))
-
-# ─── Утилита безопасного открытия Pyrogram-клиента ─────────────────────────────
-# Иногда при повторных подключениях к одному .session-файлу SQLite ещё держит
-# блокировку и Pyrogram выбрасывает «database is locked».  Ниже — вспомогательная
-# функция, которая делает несколько повторов с короткой задержкой, тем самым
-# надёжно устраняя временный конфликт.
-
-def open_client(session_name: str, api_id: Union[int, str], api_hash: str,
-                retries: int = 3, delay: float = 0.3, start_client: bool = True) -> Client:
-    """Возвращает *подключённый* Pyrogram-клиент.
-
-    Если при открытии возникает sqlite3.OperationalError «database is locked»,
-    делает до *retries* попыток с экспоненциальной paузой.
-    """
-    lock_path = f"{session_name}.lock"
-    for attempt in range(retries):
-        lock = None
-        cli = None
-        try:
-            # Эксклюзивная блокировка на файл-сессию
-            lock = FileLock(lock_path)
-            # Даём короткий таймаут, чтобы предыдущая операция успела освободить lock
-            lock.acquire(timeout=5)
-
-            cli = Client(session_name, int(api_id), api_hash)
-            if start_client:
-                # start() гарантирует инициализацию client.me (is_premium и пр.)
-                # Это устраняет внутреннюю ошибку Pyrogram: 'NoneType' object has no attribute 'is_premium'
-                cli.start()
-            else:
-                # Для сценариев авторизации (send_code/sign_in) достаточно connect(),
-                # чтобы избежать зависаний при интерактивном вводе внутри start().
-                cli.connect()
-
-            # Сохраняем lock внутри клиента, чтобы потом освободить
-            cli._file_lock = lock
-            return cli
-        except Exception as exc:
-            # Если что-то пошло не так – корректно освобождаем ресурсы перед ретраем/выходом
-            try:
-                if cli is not None:
-                    try:
-                        cli.stop()
-                    except Exception:
-                        try:
-                            cli.disconnect()
-                        except Exception:
-                            pass
-                if lock is not None:
-                    try:
-                        lock.release()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
-            # Если lock уже кем-то захвачен – делаем несколько повторов перед ошибкой
-            if isinstance(exc, Timeout):
-                # Если lock завис – пробуем мягко удалить явно старый или сломанный lock-файл
-                try:
-                    import os, time as _t
-                    if os.path.exists(lock_path):
-                        age = _t.time() - os.path.getmtime(lock_path)
-                        if age > 300:  # 5 минут
-                            os.remove(lock_path)
-                            _t.sleep(0.2)
-                            continue
-                except Exception:
-                    pass
-                if attempt < retries - 1:
-                    time.sleep(delay * (attempt + 1))
-                    continue
-                raise RuntimeError("Сессия уже используется другим процессом. Закройте другие окна авторизации или дождитесь завершения предыдущей операции.")
-
-            if "database is locked" in str(exc).lower() and attempt < retries - 1:
-                time.sleep(delay * (attempt + 1))
-                continue
-            raise
-
-    # Не должно дойти: если дошло — пробрасываем последнюю ошибку
-    raise RuntimeError("Failed to open client due to persistent database lock")
 
 class AuthDialog(QDialog):
     def __init__(self, parent=None):
@@ -223,320 +138,100 @@ class PasswordDialog(QDialog):
         buttons_layout.addWidget(cancel_button)
         layout.addLayout(buttons_layout)
 
-class TelegramWorker(QThread):
-    finished = pyqtSignal(bool, str, dict)
-    
-    def __init__(self, session_name, api_id, api_hash, phone, phone_code=None, phone_code_hash=None, password=None):
-        super().__init__()
-        self.session_name = session_name
-        self.api_id = api_id
-        self.api_hash = api_hash
-        self.phone = phone
-        self.phone_code = phone_code
-        self.phone_code_hash = phone_code_hash
-        self.password = password
-        self.extra = {}
-    
-    def run(self):
-        try:
-            app_client = None
-            # Убедимся, что родительская директория для .session-файла присутствует
-            Path(self.session_name).parent.mkdir(parents=True, exist_ok=True)
-            _dbg(f'TelegramWorker: open session {self.session_name}')
-            app_client = open_client(self.session_name, self.api_id, self.api_hash, start_client=False)
-            
-            if self.phone_code is None:
-                # Первый этап - запрос кода
-                logging.debug(f"[AuthWorker] send_code to {self.phone}")
-                try:
-                    sent_code = app_client.send_code(self.phone)
-                except errors.FloodWait as fw:
-                    app_client.disconnect()
-                    self.finished.emit(False, f'FLOOD_WAIT_{fw.value}', {})
-                    return
-                self.extra = {'phone_code_hash': sent_code.phone_code_hash}
-                logging.debug(f"[AuthWorker] phone_code_hash={sent_code.phone_code_hash}")
-                app_client.disconnect()
-                self.finished.emit(True, 'NEED_CODE', self.extra)
-                return
-                
-            try:
-                # Второй этап - ввод кода
-                if self.phone_code_hash is None:
-                    app_client.disconnect()
-                    self.finished.emit(False, 'MISSING_HASH', self.extra)
-                    return
-                app_client.sign_in(
-                    phone_number=self.phone,
-                    phone_code_hash=self.phone_code_hash,
-                    phone_code=self.phone_code
-                )
-            except errors.PhoneCodeExpired:
-                # Код истёк или введён неверно – сообщаем GUI, чтобы инициировать новый запрос
-                app_client.disconnect()
-                self.finished.emit(False, 'PHONE_CODE_EXPIRED', {})
-                return
-            except errors.SessionPasswordNeeded:
-                # Третий этап - ввод пароля 2FA
-                if self.password:
-                    try:
-                        app_client.check_password(self.password)
-                    except Exception as e:
-                        app_client.disconnect()
-                        self.finished.emit(False, str(e), self.extra)
-                        return
-                else:
-                    app_client.disconnect()
-                    self.finished.emit(True, 'NEED_PASSWORD', self.extra)
-                    return
-            except errors.PhoneCodeInvalid:
-                app_client.disconnect()
-                self.finished.emit(False, 'PHONE_CODE_INVALID', self.extra)
-                return
-                
-            app_client.disconnect()
-            # Снимаем файловый lock
-            try:
-                if hasattr(app_client, "_file_lock"):
-                    app_client._file_lock.release()
-            except Exception:
-                pass
-            # Дополнительно закрываем SQLite-соединение и собираем GC, чтобы гарантировать снятие блокировки
-            try:
-                del app_client
-                import gc; gc.collect()
-            except Exception:
-                pass
-            self.finished.emit(True, 'SUCCESS', self.extra)
-        except Exception as e:
-            self.finished.emit(False, str(e), self.extra)
-        finally:
-            try:
-                if app_client is not None:
-                    try:
-                        app_client.disconnect()
-                    except Exception:
-                        pass
-                    try:
-                        if hasattr(app_client, "_file_lock"):
-                            app_client._file_lock.release()
-                    except Exception:
-                        pass
-                    try:
-                        del app_client
-                        import gc; gc.collect()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-
 class TelegramAuthWorker(QThread):
-    """Поток, который ведёт авторизацию полностью (send_code → sign_in → check_password).\n
-    • send_code вызывается один раз при запуске.\n    • Поток остаётся работать и ждёт, пока GUI пришлёт код или пароль через сигналы.\n    • Клиент НЕ отключается между шагами, поэтому hash не устаревает."""
+    result = pyqtSignal(bool, str, dict)
+    progress = pyqtSignal(int, str)
+    qr = pyqtSignal(str)
+    submit_code = pyqtSignal(str)
+    submit_password = pyqtSignal(str)
 
-    finished = pyqtSignal(bool, str, dict)             # success, message, extra
-    submit_code = pyqtSignal(str)                      # принимает введённый код из GUI
-    submit_password = pyqtSignal(str)                  # принимает пароль 2FA из GUI
-    progress = pyqtSignal(int, str)                    # progress_value, status_text
-    
-    def __init__(self, session_name: str, api_id: int, api_hash: str, phone: str):
+    def __init__(self, session_name, api_id, api_hash, phone, qr_login=False, expected_user_id=None):
         super().__init__()
-        self.session_name = session_name
-        self.api_id = api_id
-        self.api_hash = api_hash
+        self.client = Client(session_name, api_id, api_hash)
         self.phone = phone
-
-        # Данные, которые пополняет GUI
-        self.phone_code: Optional[str] = None
-        self.phone_code_hash: Optional[str] = None
-        self.password: Optional[str] = None
-
-        # служебные флаги
-        self._signed_in = False
+        self.expected_user_id = expected_user_id
+        self.qr_login = qr_login
         self._cancel_requested = False
-
-        # Соединяем внутренние слоты
+        self.client.cancelled = lambda: self._cancel_requested
+        self.code = None
+        self.password = None
         self.submit_code.connect(self._on_code)
         self.submit_password.connect(self._on_password)
 
+    def _on_code(self, value):
+        self.code = value
+
+    def _on_password(self, value):
+        self.password = value
+
     def cancel(self):
-        """Запрашивает отмену процесса авторизации."""
         self._cancel_requested = True
 
-    @pyqtSlot(str)
-    def _on_code(self, code: str):
-        self.phone_code = code.strip()
-
-    @pyqtSlot(str)
-    def _on_password(self, pwd: str):
-        self.password = pwd
-    
     def run(self):
+        deadline = time.monotonic() + 120
+        displayed = None
+        success = False
+        status = 'CANCELLED'
+        extra = {}
         try:
-            # Прогресс: Начало авторизации (0%)
-            self.progress.emit(0, "Подключение к Telegram...")
-
-            # Убедимся, что родительская директория для .session-файла присутствует
-            Path(self.session_name).parent.mkdir(parents=True, exist_ok=True)
-            _dbg(f'TelegramAuthWorker: open session {self.session_name}')
-
-            # Прогресс: Подключение (20%)
-            self.progress.emit(20, "Установка соединения...")
-            client = open_client(self.session_name, self.api_id, self.api_hash, start_client=False)
-
-            # 1. Отправляем код всегда один раз (40%)
-            self.progress.emit(40, "Отправка кода подтверждения...")
-            try:
-                sent = client.send_code(self.phone)
-            except errors.FloodWait as fw:
-                client.disconnect()
-                self.progress.emit(100, f"FloodWait {fw.value} сек")
-                self.finished.emit(False, f"FLOOD_WAIT_{fw.value}", {})
-                return
-            except errors.PhoneNumberInvalid:
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                self.progress.emit(100, "Неверный номер телефона")
-                self.finished.emit(False, "PHONE_NUMBER_INVALID", {})
-                return
-            except errors.ApiIdInvalid:
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                self.progress.emit(100, "Неверный API ID")
-                self.finished.emit(False, "API_ID_INVALID", {})
-                return
-            except errors.ApiHashInvalid:
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                self.progress.emit(100, "Неверный API Hash")
-                self.finished.emit(False, "API_HASH_INVALID", {})
-                return
-
-            self.phone_code_hash = sent.phone_code_hash
-            self.progress.emit(60, "Ожидание кода подтверждения...")
-            self.finished.emit(True, "NEED_CODE", {"phone_code_hash": self.phone_code_hash})
-
-            # Основной цикл ожидания ввода пользователя
-            while not self._signed_in:
-                self.msleep(200)  # 0.2 секунды – нагрузка минимальна
-
-                # Отмена пользователем
-                if self._cancel_requested:
+            self.client.connect()
+            while not self._cancel_requested and time.monotonic() < deadline:
+                state = self.client.state
+                kind = state.get('@type')
+                if kind == 'authorizationStateReady':
+                    user = self.client.get_me()
+                    verify_user_identity(user, {'phone': self.phone, 'user_id': self.expected_user_id})
+                    extra = {'phone': '+' + user.phone_number if user.phone_number else self.phone,
+                             'name': user.first_name or 'Telegram', 'user_id': user.id}
+                    success, status = True, 'SUCCESS'
+                    break
+                if kind != displayed:
+                    displayed = kind
+                    if kind == 'authorizationStateWaitPhoneNumber':
+                        if self.qr_login:
+                            self.client.request('requestQrCodeAuthentication', other_user_ids=[])
+                        else:
+                            self.client.request('setAuthenticationPhoneNumber', phone_number=self.phone)
+                    elif kind == 'authorizationStateWaitCode':
+                        self.result.emit(True, 'NEED_CODE', {})
+                    elif kind == 'authorizationStateWaitPassword':
+                        self.result.emit(True, 'NEED_PASSWORD', {})
+                    elif kind not in ('authorizationStateWaitOtherDeviceConfirmation', 'authorizationStateWaitTdlibParameters'):
+                        raise RPCError('Unsupported authorization state: ' + str(kind))
+                if kind == 'authorizationStateWaitOtherDeviceConfirmation':
+                    link = state['link']
+                    if getattr(self, 'last_link', None) != link:
+                        self.last_link = link
+                        self.qr.emit(link)
+                elif kind == 'authorizationStateWaitCode' and self.code:
+                    code, self.code = self.code, None
                     try:
-                        client.disconnect()
-                    except Exception:
-                        pass
+                        self.client.request('checkAuthenticationCode', code=code)
+                    except RPCError as error:
+                        if 'PHONE_CODE_INVALID' not in str(error):
+                            raise
+                        self.result.emit(True, 'NEED_CODE', {})
+                elif kind == 'authorizationStateWaitPassword' and self.password:
+                    password, self.password = self.password, None
                     try:
-                        if hasattr(client, "_file_lock"):
-                            client._file_lock.release()
-                    except Exception:
-                        pass
-                    try:
-                        del client
-                        import gc; gc.collect()
-                    except Exception:
-                        pass
-                    self.progress.emit(100, "Авторизация отменена")
-                    self.finished.emit(False, "CANCELLED", {})
-                    return
-
-                # --- Ввод кода ---
-                if self.phone_code and not self._signed_in:
-                    self.progress.emit(80, "Проверка кода подтверждения...")
-                    try:
-                        client.sign_in(
-                            phone_number=self.phone,
-                            phone_code_hash=self.phone_code_hash,
-                            phone_code=self.phone_code,
-                        )
-                        self._signed_in = True
-                        self.progress.emit(100, "Авторизация успешна")
-                    except errors.PhoneCodeInvalid:
-                        self.phone_code = None
-                        self.progress.emit(60, "Неверный код, повторите")
-                        self.finished.emit(False, "PHONE_CODE_INVALID", {})
-                    except errors.PhoneCodeExpired:
-                        sent = client.send_code(self.phone)
-                        self.phone_code_hash = sent.phone_code_hash
-                        self.phone_code = None
-                        self.progress.emit(40, "Код истек, отправлен новый")
-                        self.finished.emit(False, "PHONE_CODE_EXPIRED", {"phone_code_hash": self.phone_code_hash})
-                    except errors.FloodWait as fw:
-                        self.phone_code = None
-                        try:
-                            client.disconnect()
-                        except Exception:
-                            pass
-                        self.progress.emit(100, f"FloodWait {fw.value} сек")
-                        self.finished.emit(False, f"FLOOD_WAIT_{fw.value}", {})
-                        return
-                    except errors.SessionPasswordNeeded:
-                        # Требуется пароль 2FA – ждём ввода
-                        self.phone_code = None
-                        self.progress.emit(90, "Требуется пароль 2FA")
-                        self.finished.emit(True, "NEED_PASSWORD", {})
-
-                # --- Ввод пароля 2FA ---
-                if self.password and not self._signed_in:
-                    self.progress.emit(95, "Проверка пароля 2FA...")
-                    try:
-                        client.check_password(self.password)
-                        self._signed_in = True
-                        self.progress.emit(100, "Авторизация успешна")
-                    except errors.PasswordHashInvalid:
-                        self.password = None
-                        self.progress.emit(90, "Неверный пароль 2FA")
-                        self.finished.emit(False, "PASSWORD_INVALID", {})
-
-            # Успех
-            self.progress.emit(100, "Завершение авторизации...")
-            try:
-                client.disconnect()
-            except Exception:
-                pass
-            # Снимаем файловый lock
-            try:
-                if hasattr(client, "_file_lock"):
-                    client._file_lock.release()
-            except Exception:
-                pass
-            # Дополнительно закрываем SQLite-соединение и собираем GC, чтобы гарантировать снятие блокировки
-            try:
-                del client
-                import gc; gc.collect()
-            except Exception:
-                pass
-            self.progress.emit(100, "Авторизация завершена")
-            self.finished.emit(True, "SUCCESS", {})
-
-        except Exception as e:
-            self.progress.emit(100, f"Ошибка: {str(e)[:30]}...")
-            self.finished.emit(False, str(e), {})
+                        self.client.request('checkAuthenticationPassword', password=password)
+                    except RPCError as error:
+                        if 'PASSWORD_HASH_INVALID' not in str(error):
+                            raise
+                        self.result.emit(True, 'NEED_PASSWORD', {})
+                self.client.transport.pump(0.1)
+            if not success and not self._cancel_requested:
+                status = 'Authorization timed out'
+        except FloodWait as error:
+            status = str(error)
+        except Exception as error:
+            status = str(error) if not self._cancel_requested else 'CANCELLED'
         finally:
             try:
-                if 'client' in locals() and client is not None:
-                    try:
-                        client.disconnect()
-                    except Exception:
-                        pass
-                    try:
-                        if hasattr(client, "_file_lock"):
-                            client._file_lock.release()
-                    except Exception:
-                        pass
-                    try:
-                        del client
-                        import gc; gc.collect()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                self.client.stop()
+            except Exception as error:
+                success, status = False, str(error)
+            self.result.emit(success, status, extra)
 
 class OptimizedBroadcastWorker(QThread):
     """Оптимизированный поток рассылки с волновой отправкой.
@@ -564,9 +259,12 @@ class OptimizedBroadcastWorker(QThread):
                  dry_run: bool = False):
         super().__init__()
         self.accounts_info = accounts_info
+        names = [account['name'] for account in accounts_info]
+        if len(set(names)) != len(names):
+            raise ValueError('Account names must be unique within a queue')
         # Конвертируем HTML из скрипта сразу в Markdown V2
         self.message = html_to_telegram(message)
-        self.media_files = media_files or []  # Список путей к медиа файлам
+        self.media_files = list(media_files or [])  # Список путей к медиа файлам
         self.inter_wave_delay_min = inter_wave_delay_min        # Минимальная задержка между волнами
         self.inter_wave_delay_max = inter_wave_delay_max        # Максимальная задержка между волнами
         self.scheduled_params = scheduled_params                 # Параметры отложенной отправки
@@ -582,11 +280,11 @@ class OptimizedBroadcastWorker(QThread):
         self._init_broadcast_state()
 
         # Статистика
-        self.total_leads: int = 0
+        self.total_leads = sum(len(acc.get('recipients', [])) for acc in accounts_info)
+        self.previewed = 0
         self.sent_ok: int = 0
         self.sent_fail: int = 0
         self.error_reasons: list[str] = []
-        self.schedule_corrected: int = 0  # Количество скорректированных планирований
 
         # Механизм синхронизации для предотвращения race condition
         self.client_locks = {}  # QMutex для каждого аккаунта
@@ -601,6 +299,7 @@ class OptimizedBroadcastWorker(QThread):
 
     def run(self):
         """Основная логика волновой отправки."""
+        state_ready = False
         try:
             # Глобальный межпроцессный lock: только одна рассылка одновременно
             try:
@@ -612,12 +311,13 @@ class OptimizedBroadcastWorker(QThread):
                 self.progress.emit(100, "Рассылка занята")
                 return
             except Exception:
-                # Не блокируем из-за ошибок lock, просто продолжаем
-                self._broadcast_lock = None
+                raise
             # Прогресс: Начало (0%)
             self.progress.emit(0, "Подготовка рассылки...")
 
-            if self.scheduled_params:
+            if self.dry_run:
+                self.log.emit("<b>Пробный запуск без подключения к Telegram</b>")
+            elif self.scheduled_params:
                 self.log.emit("<b>🚀 Начинаем отложенную рассылку</b>")
                 self.log.emit(f"Аккаунтов: {len(self.accounts_info)} | Начало: {self.scheduled_params['start_datetime_local'].strftime('%d.%m.%Y %H:%M')} ({self.scheduled_params['timezone_name']}) | Задержка между сообщениями: {self.scheduled_params['message_delay_minutes']} мин")
             else:
@@ -625,8 +325,15 @@ class OptimizedBroadcastWorker(QThread):
                 self.log.emit(f"Аккаунтов: {len(self.accounts_info)} | Задержка между аккаунтами: 3.0с | Задержка между волнами: {self.inter_wave_delay_min:.1f}-{self.inter_wave_delay_max:.1f}с")
 
             # Шаг 1: Инициализируем механизм синхронизации (5%)
-            self.progress.emit(5, "Инициализация синхронизации...")
-            self._initialize_sync()
+            if not self.dry_run:
+                self.progress.emit(5, "Инициализация синхронизации...")
+                self._initialize_sync()
+                existing = BroadcastState.load(self.session_id)
+                if existing:
+                    self.broadcast_state = existing
+                    self.failed_accounts.update(existing.failed_accounts)
+                self.broadcast_state.save()
+                state_ready = True
 
             # Проверяем наличие аккаунтов
             if not self.accounts_info:
@@ -665,7 +372,9 @@ class OptimizedBroadcastWorker(QThread):
                 # Для отложенной отправки соблюдаем интервалы, чтобы избежать одновременной отправки всех волн
                 if wave_idx < max_messages - 1:
                     actual_wave_delay = random.uniform(self.inter_wave_delay_min, self.inter_wave_delay_max)
-                    if self.scheduled_params:
+                    if actual_wave_delay <= 0:
+                        continue
+                    if self.scheduled_params and not self.dry_run:
                         self.log.emit(f"⏳ Отложенная отправка: ожидание {actual_wave_delay:.1f}с до следующей волны...")
                     else:
                         self.log.emit(f"⏳ Ожидание {actual_wave_delay:.1f}с до следующей волны...")
@@ -673,9 +382,8 @@ class OptimizedBroadcastWorker(QThread):
 
             # Итоговый отчёт (100%)
             self.progress.emit(100, "Формирование отчета...")
-            self._generate_report()
-
-            self.progress.emit(100, "Рассылка завершена")
+            status = self._generate_report()
+            self.progress.emit(100, status)
 
         except Exception as e:
             self.log.emit(f"<span style='color:red'>❌ Критическая ошибка: {str(e)}</span>")
@@ -683,7 +391,7 @@ class OptimizedBroadcastWorker(QThread):
             return
         finally:
             # Сохраняем состояние рассылки для возможности возобновления
-            if self.broadcast_state:
+            if state_ready and self._broadcast_lock.is_locked:
                 try:
                     self.broadcast_state.save()
                     self.log.emit(f"📊 Состояние рассылки сохранено (сессия: {self.session_id})")
@@ -691,7 +399,8 @@ class OptimizedBroadcastWorker(QThread):
                     self.log.emit(f"<span style='color:orange'>⚠️ Ошибка сохранения состояния: {str(state_err)}</span>")
 
             try:
-                self._cleanup_clients()
+                if not self.dry_run:
+                    self._cleanup_clients()
             except Exception as cleanup_err:
                 _dbg(f"Cleanup error: {cleanup_err}")
             # Снимаем глобальный lock
@@ -725,6 +434,12 @@ class OptimizedBroadcastWorker(QThread):
             message=self.message
         )
 
+        self.broadcast_state.options = {'media_files': self.media_files, 'kind': 'main',
+                                        'delay_min': self.inter_wave_delay_min, 'delay_max': self.inter_wave_delay_max,
+                                        'floodwait_auto_wait': self.floodwait_auto_wait, 'floodwait_max_wait': self.floodwait_max_wait,
+                                        'floodwait_exclude_threshold': self.floodwait_exclude_threshold,
+                                        'schedule': {key: value.isoformat() if isinstance(value, datetime.datetime) else value
+                                                     for key, value in (self.scheduled_params or {}).items()}}
         self.log.emit(f"📊 Создана сессия рассылки: {self.session_id}")
 
     def _get_client(self, account_name: str, account_data: dict):
@@ -756,10 +471,14 @@ class OptimizedBroadcastWorker(QThread):
 
                 # Добавим небольшую случайную задержку, чтобы избежать одновременного захвата sqlite/lock
                 time.sleep(random.uniform(0.05, 0.2))
-                client = open_client(account_data['session_name'], account_data['api_id'], account_data['api_hash'])
+                client = client_for_account(account_data)
+                client.cancelled = lambda: self._stop_requested
+                client.start()
                 self.active_clients[account_name] = client
                 return client
 
+            except (FloodWait, PeerFlood):
+                raise
             except Exception as e:
                 # Не помечаем аккаунт как проваленный при временной блокировке сессии.
                 # Такие ошибки транзиентны и должны повторно пытаться на следующих волнах.
@@ -786,39 +505,9 @@ class OptimizedBroadcastWorker(QThread):
 
         with QMutexLocker(mutex):
             if account_name in self.active_clients:
-                client = None
-                try:
-                    client = self.active_clients[account_name]
-                    # Корректно останавливаем Pyrogram-клиент, чтобы закрыть event loop и sqlite
-                    try:
-                        client.stop()
-                    except Exception:
-                        try:
-                            client.disconnect()
-                        except Exception:
-                            pass
-                    # Снимаем файловый lock
-                    if hasattr(client, "_file_lock"):
-                        try:
-                            client._file_lock.release()
-                        except Exception:
-                            pass
-                except Exception as e:
-                    _dbg(f'Error disconnecting client {account_name}: {e}')
-                finally:
-                    # Гарантированно удаляем из активных клиентов
-                    if account_name in self.active_clients:
-                        del self.active_clients[account_name]
-                    
-                    # Дополнительная очистка памяти
-                    if client:
-                        try:
-                            # Освобождаем SQLite соединения
-                            import gc
-                            del client
-                            gc.collect()
-                        except Exception:
-                            pass
+                client = self.active_clients[account_name]
+                client.stop()
+                del self.active_clients[account_name]
 
     def _send_wave(self, wave_idx: int):
         """Отправляет волну сообщений (одно сообщение всеми аккаунтами)."""
@@ -833,7 +522,9 @@ class OptimizedBroadcastWorker(QThread):
         if not active_accounts:
             return
 
-        if self.scheduled_params:
+        if self.dry_run:
+            self.log.emit(f"Аккаунтов в этой волне: {len(active_accounts)}")
+        elif self.scheduled_params:
             self.log.emit(f"Планирование отправки {len(active_accounts)} аккаунтами...")
         else:
             self.log.emit(f"Отправка {len(active_accounts)} аккаунтами...")
@@ -857,642 +548,50 @@ class OptimizedBroadcastWorker(QThread):
                 self.log.emit(f"⏱️  Задержка {actual_delay:.1f}с перед следующим аккаунтом...")
                 self._wait_with_check(actual_delay)
 
-    def _send_single_message(self, account_name: str, account_data: dict, recipient: str, message_num: int, retry_count: int = 0):
-        """Отправляет одно сообщение от конкретного аккаунта."""
+    def _send_single_message(self, account_name, account_data, recipient, message_num, retry_count=0):
+        if self._stop_requested:
+            return False
+        if self.dry_run:
+            self.log.emit(f"{account_name}: DRY-RUN #{message_num} → {recipient}")
+            self.previewed += 1
+            return True
+        if self.broadcast_state.is_attempted(account_name, recipient):
+            return False
         try:
-            def norm(r: str):
-                r = r.strip().replace('https://t.me/', '').replace('http://t.me/', '').replace('t.me/', '')
-                if r.startswith('@'):
-                    r = r[1:]
-                return r
-
-            normalized_recipient = norm(recipient)
-            # DRY-RUN: ничего не отправляем, только логируем успешную 'проверку'
-            if self.dry_run:
-                self.log.emit(f"{account_name}: 🧪 DRY-RUN #{message_num} → {recipient}")
-                self.sent_ok += 1
-                if self.broadcast_state:
-                    wave_idx = message_num - 1
-                    self.broadcast_state.mark_message_sent(account_name, recipient, wave_idx)
-                return True
-
-            # Получаем или создаем клиента с синхронизацией
             client = self._get_client(account_name, account_data)
             if not client:
                 return False
-
-            _dbg(f'optimized_send: {account_name} -> {normalized_recipient} (msg #{message_num})')
-
-            # Перед отправкой проверяем, что клиент авторизован и инициализирован.
-            # Это устраняет редкую ошибку внутри Pyrogram: `'NoneType' object has no attribute 'is_premium'`,
-            # возникающую, когда `client.me` ещё не инициализирован или сессия невалидна.
-            try:
-                me = client.get_me()
-                if me is None:
-                    raise errors.Unauthorized("Client is not authorized")
-            except Exception as auth_exc:
-                self.sent_fail += 1
-                self.error_reasons.append(f"{account_name}: аккаунт не авторизован – {str(auth_exc)[:100]}")
-                self.log.emit("<span style='color:red'>%s: ❌ Аккаунт не авторизован или сессия повреждена. Перезайдите во вкладке «Аккаунты».</span>" % account_name)
-                logging.error(f"ACCOUNT_UNAUTHORIZED: {account_name}: {auth_exc}")
-                self.failed_accounts.add(account_name)
-                if self.broadcast_state:
-                    self.broadcast_state.mark_account_failed(account_name)
-                return False
-
-            # Определяем время отправки для отложенной отправки
+            client.cancelled = lambda: self._stop_requested
             schedule_date = None
-            schedule_valid = True
             if self.scheduled_params:
-                # Расчет времени отправки: start_datetime_utc + (message_num - 1) * message_delay_minutes
-                message_delay_seconds = (message_num - 1) * self.scheduled_params['message_delay_minutes'] * 60
-                schedule_datetime_utc = self.scheduled_params['start_datetime_utc'] + datetime.timedelta(seconds=message_delay_seconds)
-
-                # Проверяем корректность времени планирования
-                current_time = datetime.datetime.now(datetime.timezone.utc)
-                max_future_time = current_time + datetime.timedelta(days=365)  # Telegram ограничивает планирование до 1 года
-
-                if schedule_datetime_utc <= current_time:
-                    # Время уже прошло - отправляем немедленно
-                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Время планирования #{message_num} уже прошло - отправка немедленно</span>")
-                    schedule_date = None
-                    schedule_valid = False
-                    self.schedule_corrected += 1
-                elif schedule_datetime_utc > max_future_time:
-                    # Слишком далеко в будущем
-                    self.log.emit(f"<span style='color:red'>{account_name}: ❌ Время планирования #{message_num} слишком далеко в будущем (макс. 1 год)</span>")
-                    schedule_date = None
-                    schedule_valid = False
-                    self.schedule_corrected += 1
-                else:
-                    schedule_date = schedule_datetime_utc
-
-                # Показываем время в локальном часовом поясе пользователя для удобства
-                local_schedule_time = schedule_datetime_utc.astimezone(self.scheduled_params['start_datetime_local'].tzinfo)
-                if schedule_valid:
-                    self.log.emit(f"{account_name}: 📅 Отложенная отправка #{message_num} на {local_schedule_time.strftime('%d.%m.%Y %H:%M')} ({self.scheduled_params['timezone_name']})")
-                else:
-                    self.log.emit(f"{account_name}: 📅 Планирование #{message_num} на {local_schedule_time.strftime('%d.%m.%Y %H:%M')} ({self.scheduled_params['timezone_name']}) - скорректировано")
-
-            # Отправляем медиа файлы, если они есть
-            media_sent = False
-            if self.media_files:
-                # Отправляем каждое изображение с текстом как подписью
-                for media_file in self.media_files:
-                    try:
-                        # Проверяем, существует ли файл
-                        if not os.path.exists(media_file):
-                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Файл не найден: {os.path.basename(media_file)}</span>")
-                            continue
-
-                        # Проверяем размер файла
-                        file_size = os.path.getsize(media_file)
-                        max_photo_size = 10 * 1024 * 1024  # 10MB для фото в Telegram
-                        max_document_size = 2 * 1024 * 1024 * 1024  # 2GB для документов в Telegram
-
-                        if file_size > max_document_size:
-                            self.log.emit(f"<span style='color:red'>{account_name}: ❌ Файл слишком большой для Telegram (макс 2GB): {os.path.basename(media_file)} ({file_size / (1024*1024*1024):.1f}GB)</span>")
-                            continue
-
-                        # Определяем тип файла по расширению
-                        import mimetypes
-                        mime_type, _ = mimetypes.guess_type(media_file)
-
-                        # Проверяем, удалось ли определить MIME-тип
-                        if mime_type is None:
-                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Не удалось определить тип файла: {os.path.basename(media_file)} - отправка как документ</span>")
-                            mime_type = 'application/octet-stream'  # fallback тип
-
-                        # Определяем caption (текст только к первому файлу)
-                        caption = self.message if media_file == self.media_files[0] else None
-                        # Telegram ограничивает длину подписи 1024 символами
-                        send_text_separately_after_media = False
-                        caption_to_send = caption
-                        if caption and len(caption) > 1024:
-                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Подпись длиннее 1024 символов – отправим текст отдельным сообщением</span>")
-                            caption_to_send = None
-                            send_text_separately_after_media = True
-
-                        if mime_type == 'image/gif':
-                            # Специальная обработка для GIF файлов
-                            try:
-                                client.send_document(
-                                    chat_id=normalized_recipient,
-                                    document=media_file,
-                                    caption=caption_to_send,
-                                    parse_mode=ParseMode.HTML,
-                                    schedule_date=schedule_date
-                                )
-                                schedule_status = "запланирован" if schedule_date else "отправлен"
-                                self.log.emit(f"{account_name}: 📎 GIF {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                            except Exception as schedule_error:
-                                # Если планирование не удалось, пробуем отправить без schedule_date
-                                schedule_error_str = str(schedule_error).lower()
-                                is_schedule_error = (
-                                    "schedule" in schedule_error_str or
-                                    "too old" in schedule_error_str or
-                                    "too many" in schedule_error_str or
-                                    "invalid schedule" in schedule_error_str
-                                )
-                                if schedule_date and is_schedule_error:
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование GIF не удалось: {schedule_error} - отправка немедленно</span>")
-                                    client.send_document(
-                                        chat_id=normalized_recipient,
-                                        document=media_file,
-                                    caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML
-                                )
-                                self.log.emit(f"{account_name}: 📎 GIF {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлен немедленно")
-                                self.schedule_corrected += 1
-                            else:
-                                raise schedule_error
-                        elif mime_type and mime_type.startswith('video/'):
-                            # Отправляем как видео
-                            try:
-                                client.send_video(
-                                    chat_id=normalized_recipient,
-                                    video=media_file,
-                                    caption=caption_to_send,
-                                    parse_mode=ParseMode.HTML,
-                                    schedule_date=schedule_date
-                                )
-                                schedule_status = "запланировано" if schedule_date else "отправлено"
-                                self.log.emit(f"{account_name}: 🎬 Видео {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                            except Exception as schedule_error:
-                                schedule_error_str = str(schedule_error).lower()
-                                is_schedule_error = (
-                                    "schedule" in schedule_error_str or
-                                    "too old" in schedule_error_str or
-                                    "too many" in schedule_error_str or
-                                    "invalid schedule" in schedule_error_str
-                                )
-                                if schedule_date and is_schedule_error:
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование видео не удалось: {schedule_error} - отправка немедленно</span>")
-                                    client.send_video(
-                                        chat_id=normalized_recipient,
-                                        video=media_file,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML
-                                    )
-                                    self.log.emit(f"{account_name}: 🎬 Видео {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлено немедленно")
-                                    self.schedule_corrected += 1
-                                else:
-                                    raise schedule_error
-                        elif mime_type and mime_type.startswith('audio/'):
-                            # Отправляем как аудио
-                            try:
-                                client.send_audio(
-                                    chat_id=normalized_recipient,
-                                    audio=media_file,
-                                    caption=caption_to_send,
-                                    parse_mode=ParseMode.HTML,
-                                    schedule_date=schedule_date
-                                )
-                                schedule_status = "запланировано" if schedule_date else "отправлено"
-                                self.log.emit(f"{account_name}: 🎵 Аудио {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                            except Exception as schedule_error:
-                                schedule_error_str = str(schedule_error).lower()
-                                is_schedule_error = (
-                                    "schedule" in schedule_error_str or
-                                    "too old" in schedule_error_str or
-                                    "too many" in schedule_error_str or
-                                    "invalid schedule" in schedule_error_str
-                                )
-                                if schedule_date and is_schedule_error:
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование аудио не удалось: {schedule_error} - отправка немедленно</span>")
-                                    client.send_audio(
-                                        chat_id=normalized_recipient,
-                                        audio=media_file,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML
-                                    )
-                                    self.log.emit(f"{account_name}: 🎵 Аудио {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлено немедленно")
-                                    self.schedule_corrected += 1
-                                else:
-                                    # Невозможно запланировать и отправить – пробуем как документ без планирования
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Отправка GIF как документ не удалась: {schedule_error}</span>")
-                                    raise schedule_error
-                        elif mime_type and mime_type.startswith('image/'):
-                            # Фото принимаются как фото только для JPEG/PNG. Остальные форматы отправляем как документ.
-                            allowed_photo_types = {'image/jpeg', 'image/png'}
-                            if mime_type not in allowed_photo_types:
-                                self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Формат изображения не поддерживается как фото ({mime_type}), отправляем как документ: {os.path.basename(media_file)}</span>")
-                                try:
-                                    client.send_document(
-                                        chat_id=normalized_recipient,
-                                        document=media_file,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML,
-                                        schedule_date=schedule_date
-                                    )
-                                    schedule_status = "запланирован" if schedule_date else "отправлен"
-                                    self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                                except Exception as schedule_error:
-                                    schedule_error_str = str(schedule_error).lower()
-                                    is_schedule_error = (
-                                        "schedule" in schedule_error_str or
-                                        "too old" in schedule_error_str or
-                                        "too many" in schedule_error_str or
-                                        "invalid schedule" in schedule_error_str
-                                    )
-                                    if schedule_date and is_schedule_error:
-                                        self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование документа не удалось: {schedule_error} - отправка немедленно</span>")
-                                        client.send_document(
-                                            chat_id=normalized_recipient,
-                                            document=media_file,
-                                            caption=caption_to_send,
-                                            parse_mode=ParseMode.HTML
-                                        )
-                                        self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлен немедленно")
-                                        self.schedule_corrected += 1
-                                    else:
-                                        raise schedule_error
-                            elif file_size > max_photo_size:
-                                self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Изображение больше 10MB, отправляем как документ: {os.path.basename(media_file)} ({file_size / (1024*1024):.1f}MB)</span>")
-                                # Отправляем как документ
-                                try:
-                                    client.send_document(
-                                        chat_id=normalized_recipient,
-                                        document=media_file,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML,
-                                        schedule_date=schedule_date
-                                    )
-                                    schedule_status = "запланирован" if schedule_date else "отправлен"
-                                    self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                                except Exception as schedule_error:
-                                    # Если планирование не удалось, пробуем отправить без schedule_date
-                                    schedule_error_str = str(schedule_error).lower()
-                                    is_schedule_error = (
-                                        "schedule" in schedule_error_str or
-                                        "too old" in schedule_error_str or
-                                        "too many" in schedule_error_str or
-                                        "invalid schedule" in schedule_error_str
-                                    )
-                                    if schedule_date and is_schedule_error:
-                                        self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование документа не удалось: {schedule_error} - отправка немедленно</span>")
-                                        client.send_document(
-                                            chat_id=normalized_recipient,
-                                            document=media_file,
-                                            caption=caption_to_send,
-                                            parse_mode=ParseMode.HTML
-                                        )
-                                        self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлен немедленно")
-                                        self.schedule_corrected += 1
-                                    else:
-                                        # Если это не ошибка планирования, пробуем отправить как документ
-                                        try:
-                                            client.send_document(
-                                                chat_id=normalized_recipient,
-                                                document=media_file,
-                                                caption=caption_to_send,
-                                                parse_mode=ParseMode.HTML,
-                                                schedule_date=schedule_date
-                                            )
-                                            schedule_status = "запланирован" if schedule_date else "отправлен"
-                                            self.log.emit(f"{account_name}: 📎 Документ (fallback от фото) {os.path.basename(media_file)} {schedule_status}")
-                                        except Exception as doc_error:
-                                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Fallback фото→документ не удался: {doc_error}</span>")
-                                            logging.error(f"MEDIA_ERROR_FALLBACK_PHOTO_DOC: {account_name} -> {os.path.basename(media_file)}: {doc_error}")
-                                            raise schedule_error
-                            else:
-                                # Отправляем как изображение (JPEG/PNG <= 10MB)
-                                try:
-                                    with open(media_file, 'rb') as photo_fp:
-                                        client.send_photo(
-                                        chat_id=normalized_recipient,
-                                            photo=photo_fp,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML,
-                                        schedule_date=schedule_date
-                                    )
-                                    schedule_status = "запланировано" if schedule_date else "отправлено"
-                                    self.log.emit(f"{account_name}: 📎 Фото {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                                except Exception as schedule_error:
-                                    # Если планирование не удалось, пробуем отправить без schedule_date
-                                    schedule_error_str = str(schedule_error).lower()
-                                    is_schedule_error = (
-                                        "schedule" in schedule_error_str or
-                                        "too old" in schedule_error_str or
-                                        "too many" in schedule_error_str or
-                                        "invalid schedule" in schedule_error_str
-                                    )
-                                    if schedule_date and is_schedule_error:
-                                        self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование фото не удалось: {schedule_error} - отправка немедленно</span>")
-                                        with open(media_file, 'rb') as photo_fp:
-                                            client.send_photo(
-                                            chat_id=normalized_recipient,
-                                                photo=photo_fp,
-                                            caption=caption_to_send,
-                                            parse_mode=ParseMode.HTML
-                                        )
-                                        self.log.emit(f"{account_name}: 📎 Фото {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлено немедленно")
-                                        self.schedule_corrected += 1
-                                    else:
-                                        # Если это не ошибка планирования, пробуем отправить как документ
-                                        try:
-                                            client.send_document(
-                                                chat_id=normalized_recipient,
-                                                document=media_file,
-                                                caption=caption_to_send,
-                                                parse_mode=ParseMode.HTML,
-                                                schedule_date=schedule_date
-                                            )
-                                            schedule_status = "запланирован" if schedule_date else "отправлен"
-                                            self.log.emit(f"{account_name}: 📎 Документ (fallback от фото) {os.path.basename(media_file)} {schedule_status}")
-                                        except Exception as doc_error:
-                                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Fallback фото→документ не удался: {doc_error}</span>")
-                                            logging.error(f"MEDIA_ERROR_FALLBACK_PHOTO_DOC: {account_name} -> {os.path.basename(media_file)}: {doc_error}")
-                                            raise schedule_error
-                        else:
-                            # Для других типов файлов отправляем как документ
-                            try:
-                                client.send_document(
-                                    chat_id=normalized_recipient,
-                                    document=media_file,
-                                    caption=caption_to_send,
-                                    parse_mode=ParseMode.HTML,
-                                    schedule_date=schedule_date
-                                )
-                                schedule_status = "запланирован" if schedule_date else "отправлен"
-                                self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} {schedule_status}")
-                            except Exception as schedule_error:
-                                # Если планирование не удалось, пробуем отправить без schedule_date
-                                schedule_error_str = str(schedule_error).lower()
-                                is_schedule_error = (
-                                    "schedule" in schedule_error_str or
-                                    "too old" in schedule_error_str or
-                                    "too many" in schedule_error_str or
-                                    "invalid schedule" in schedule_error_str
-                                )
-                                if schedule_date and is_schedule_error:
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование документа не удалось: {schedule_error} - отправка немедленно</span>")
-                                    client.send_document(
-                                        chat_id=normalized_recipient,
-                                        document=media_file,
-                                        caption=caption_to_send,
-                                        parse_mode=ParseMode.HTML
-                                    )
-                                    self.log.emit(f"{account_name}: 📎 Документ {os.path.basename(media_file)} {'с текстом' if caption else ''} отправлен немедленно")
-                                    self.schedule_corrected += 1
-                                else:
-                                    # Невозможно запланировать и отправить – пробуем как документ без планирования (повтор)
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Отправка документа не удалась: {schedule_error}</span>")
-                                    raise schedule_error
-
-                        media_sent = True
-
-                        # Если подпись была слишком длинной, отправляем текст отдельным сообщением (только один раз)
-                        if send_text_separately_after_media and caption and media_file == self.media_files[0]:
-                            try:
-                                client.send_message(
-                                    normalized_recipient,
-                                    self.message,
-                                    parse_mode=ParseMode.HTML,
-                                    disable_web_page_preview=contains_url(self.message),
-                                    schedule_date=schedule_date
-                                )
-                                schedule_status = "запланировано" if schedule_date else "отправлено"
-                                self.log.emit(f"{account_name}: 💬 Текст {schedule_status} отдельно (подпись слишком длинная)")
-                            except Exception as schedule_error:
-                                schedule_error_str = str(schedule_error).lower()
-                                is_schedule_error = (
-                                    "schedule" in schedule_error_str or
-                                    "too old" in schedule_error_str or
-                                    "too many" in schedule_error_str or
-                                    "invalid schedule" in schedule_error_str
-                                )
-                                if schedule_date and is_schedule_error:
-                                    self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование текста не удалось: {schedule_error} - отправка немедленно</span>")
-                                    client.send_message(
-                                        normalized_recipient,
-                                        self.message,
-                                        parse_mode=ParseMode.HTML,
-                                        disable_web_page_preview=contains_url(self.message)
-                                    )
-                                    self.log.emit(f"{account_name}: 💬 Текст отправлен немедленно отдельно (подпись слишком длинная)")
-                                    self.schedule_corrected += 1
-                                else:
-                                    raise schedule_error
-
-                        # Небольшая задержка между отправкой файлов
-                        if len(self.media_files) > 1:
-                            time.sleep(0.5)
-
-                    except Exception as media_error:
-                        media_error_msg = str(media_error)
-                        self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Ошибка отправки файла {os.path.basename(media_file)}: {media_error_msg}</span>")
-                        # Логируем ошибку в auth.log для диагностики
-                        logging.error(f"MEDIA_ERROR: {account_name} -> {os.path.basename(media_file)}: {media_error_msg}")
-                        continue
-
-                # Если не удалось отправить ни одного медиа файла, отправляем текстовое сообщение
-                if not media_sent and self.message.strip():
-                    try:
-                        client.send_message(
-                            normalized_recipient,
-                            self.message,
-                            parse_mode=ParseMode.HTML,
-                            disable_web_page_preview=contains_url(self.message),
-                            schedule_date=schedule_date
-                        )
-                        schedule_status = "запланировано" if schedule_date else "отправлено"
-                        self.log.emit(f"{account_name}: 💬 Текстовое сообщение {schedule_status} (медиа файлы недоступны)")
-                    except Exception as schedule_error:
-                        # Если планирование не удалось, пробуем отправить без schedule_date
-                        schedule_error_str = str(schedule_error).lower()
-                        is_schedule_error = (
-                            "schedule" in schedule_error_str or
-                            "too old" in schedule_error_str or
-                            "too many" in schedule_error_str or
-                            "invalid schedule" in schedule_error_str
-                        )
-                        if schedule_date and is_schedule_error:
-                            self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование текста не удалось: {schedule_error} - отправка немедленно</span>")
-                            client.send_message(
-                                normalized_recipient,
-                                self.message,
-                                parse_mode=ParseMode.HTML,
-                                disable_web_page_preview=contains_url(self.message)
-                            )
-                            self.log.emit(f"{account_name}: 💬 Текстовое сообщение отправлено немедленно (медиа файлы недоступны)")
-                            self.schedule_corrected += 1
-                        else:
-                            raise schedule_error
-            else:
-                # Отправляем обычное текстовое сообщение
-                try:
-                    client.send_message(
-                        normalized_recipient,
-                        self.message,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=contains_url(self.message),
-                        schedule_date=schedule_date
-                    )
-                    schedule_status = "запланировано" if schedule_date else "отправлено"
-                    self.log.emit(f"{account_name}: 💬 Текстовое сообщение {schedule_status}")
-                except Exception as schedule_error:
-                    # Если планирование не удалось, пробуем отправить без schedule_date
-                    schedule_error_str = str(schedule_error).lower()
-                    is_schedule_error = (
-                        "schedule" in schedule_error_str or
-                        "too old" in schedule_error_str or
-                        "too many" in schedule_error_str or
-                        "invalid schedule" in schedule_error_str
-                    )
-                    if schedule_date and is_schedule_error:
-                        self.log.emit(f"<span style='color:orange'>{account_name}: ⚠️ Планирование текста не удалось: {schedule_error} - отправка немедленно</span>")
-                        client.send_message(
-                            normalized_recipient,
-                            self.message,
-                            parse_mode=ParseMode.HTML,
-                            disable_web_page_preview=contains_url(self.message)
-                        )
-                        self.log.emit(f"{account_name}: 💬 Текстовое сообщение отправлено немедленно")
-                        self.schedule_corrected += 1
-                    else:
-                        raise schedule_error
-
-            # Статистика по результату отправки текущего сообщения (получателя)
+                delay = (message_num - 1) * self.scheduled_params['message_delay_minutes']
+                schedule_date = self.scheduled_params['start_datetime_utc'] + datetime.timedelta(minutes=delay)
+            if not self.broadcast_state.begin_attempt(account_name, recipient):
+                return False
+            from delivery import send_recipient
+            limit = min(self.floodwait_max_wait, self.floodwait_exclude_threshold) if self.floodwait_auto_wait else 0
+            send_recipient(client, recipient, self.message, self.media_files, schedule_date, contains_url(self.message),
+                           flood_wait_limit=limit, wait=self._wait_with_check)
+            self.broadcast_state.mark_message_sent(account_name, recipient, message_num - 1)
+            self.broadcast_state.save()
             self.sent_ok += 1
-            media_info = " + медиа" if (self.media_files and media_sent) else ""
-
-            # Определяем статус отправки для логов
-            if self.scheduled_params:
-                if schedule_valid:
-                    schedule_info = f" (запланировано на {local_schedule_time.strftime('%H:%M')})"
-                else:
-                    schedule_info = " (отправлено немедленно - время скорректировано)"
-            else:
-                schedule_info = ""
-
-            self.log.emit(f"{account_name}: ✅ #{message_num} → {recipient}{media_info}{schedule_info}")
-
-            # Сбрасываем FloodWait множитель при успешной отправке
-
-
-            # Отмечаем сообщение как отправленное в состоянии рассылки
-            if self.broadcast_state:
-                wave_idx = message_num - 1  # Convert to 0-based
-                self.broadcast_state.mark_message_sent(account_name, recipient, wave_idx)
-
+            self.log.emit(f"{account_name}: ✅ #{message_num} → {recipient}")
             return True
-
-        except errors.FloodWait as fw:
-            wait_seconds = fw.value
-
-            if wait_seconds > self.floodwait_exclude_threshold:
-                # FloodWait слишком большой - исключаем аккаунт без ожидания
-                self.sent_fail += 1
-                self.error_reasons.append(f"{account_name}: FLOOD_WAIT {wait_seconds}s (> {self.floodwait_exclude_threshold}s) – аккаунт исключен")
-                self.log.emit(f"<span style='color:red'>{account_name}: ❌ FLOOD_WAIT {wait_seconds}s – превышен порог {self.floodwait_exclude_threshold}s, аккаунт исключен</span>")
-                logging.error(f"FLOOD_WAIT_EXCLUDED_THRESHOLD: {account_name} -> {recipient}: {wait_seconds}s > {self.floodwait_exclude_threshold}s")
-                self.failed_accounts.append(account_name)
-                return False
-            elif self.floodwait_auto_wait and wait_seconds <= self.floodwait_max_wait:
-                adapted_wait, explanation = wait_seconds, f"базовая пауза {wait_seconds}s"
-
-                self.log.emit(f"<span style='color:orange'>{account_name}: ⏳ FloodWait {wait_seconds}s – {explanation}...</span>")
-                logging.warning(f"FLOOD_WAIT_ADAPTIVE: {account_name} -> {recipient}: {wait_seconds}s -> {adapted_wait}s ({explanation})")
-
-                # Ожидаем адаптированное время
-                self._wait_with_check(adapted_wait)
-
-                # Повторяем попытку отправки (реальный ретрай)
-                self.log.emit(f"<span style='color:blue'>{account_name}: 🔄 Повторная попытка после FloodWait (#{retry_count+1})</span>")
-                # Ограничение на количество повторов, чтобы избежать бесконечных циклов
-                if retry_count < 2 and not self._stop_requested:
-                    return self._send_single_message(account_name, account_data, recipient, message_num, retry_count=retry_count+1)
-                else:
-                    # Если лимит повторов исчерпан — помечаем как неуспешную отправку
-                    self.sent_fail += 1
-                    self.error_reasons.append(f"{account_name}: FLOOD_WAIT {wait_seconds}s — лимит повторов исчерпан")
-                    return False
-            else:
-                # FloodWait в пределах порога, но автоожидание отключено или превышен max_wait
-                self.sent_fail += 1
-                self.error_reasons.append(f"{account_name}: FLOOD_WAIT {wait_seconds}s – аккаунт исключен")
-                self.log.emit(f"<span style='color:red'>{account_name}: ❌ FLOOD_WAIT {wait_seconds}s – аккаунт исключен</span>")
-                logging.error(f"FLOOD_WAIT_EXCLUDED: {account_name} -> {recipient}: {wait_seconds}s")
-                self.failed_accounts.add(account_name)
-                if self.broadcast_state:
-                    self.broadcast_state.mark_account_failed(account_name)
-                return False
-
-        except errors.PeerFlood:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: PEER_FLOOD")
-            return False
-
-        except errors.UserIsBlocked:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Пользователь заблокировал бота")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Пользователь заблокировал бота</span>")
-            logging.error(f"USER_BLOCKED: {account_name} -> {recipient}")
-            return False
-
-        except errors.PeerIdInvalid:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Неверный ID получателя")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Неверный ID получателя</span>")
-            logging.error(f"PEER_INVALID: {account_name} -> {recipient}")
-            return False
-
-        except errors.UsernameNotOccupied:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Пользователь/канал не существует")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Пользователь/канал не существует</span>")
-            logging.error(f"USERNAME_NOT_OCCUPIED: {account_name} -> {recipient}")
-            return False
-
-        except errors.ChatWriteForbidden:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Запрещено писать в чат")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Запрещено писать в чат</span>")
-            logging.error(f"CHAT_WRITE_FORBIDDEN: {account_name} -> {recipient}")
-            return False
-
-        except errors.ChannelPrivate:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Канал приватный")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Канал приватный</span>")
-            logging.error(f"CHANNEL_PRIVATE: {account_name} -> {recipient}")
-            return False
-
-        except errors.SlowmodeWait as sw:
-            # Логируем секунды, пропускаем без ожидания (для массовой рассылки рациональнее)
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Slowmode {sw.value}s – пропущен")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Slowmode {sw.value}s (пропущен без ожидания)</span>")
-            logging.warning(f"SLOWMODE_SKIP: {account_name} -> {recipient}: {sw.value}s (пропущен для эффективности рассылки)")
-            return False
-
-        except errors.MessageTooLong:
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: Сообщение слишком длинное")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – Сообщение слишком длинное</span>")
-            logging.error(f"MESSAGE_TOO_LONG: {account_name} -> {recipient}")
-            return False
-
-        # Прочие не фатальные исключения - лог и продолжить; аккаунт не исключаем
-        except (errors.ChatAdminRequired, errors.ChatRestricted, errors.UserRestricted,
-                errors.UserDeactivated, errors.UserNotMutualContact, errors.InviteHashExpired,
-                errors.MediaInvalid, errors.FileReferenceExpired, errors.StickerInvalid) as e:
-            error_type = type(e).__name__
-            self.sent_fail += 1
-            self.error_reasons.append(f"{account_name}: {error_type} – {str(e)[:100]}")
-            self.log.emit(f"<span style='color:orange'>{account_name}: ❌ #{message_num} → {recipient} – {error_type}: {str(e)[:50]}...</span>")
-            logging.warning(f"NON_FATAL_ERROR: {account_name} -> {recipient}: {error_type} - {str(e)}")
-            return False
-
-        except Exception as e:
-            self.sent_fail += 1
-            err_msg = str(e)
-            self.error_reasons.append(f"{account_name}/#{message_num} → {recipient}: {err_msg}")
-            self.log.emit(f"{account_name}: ❌ #{message_num} → {recipient} – {e}")
-            # Логируем ошибку в auth.log
-            logging.error(f"SEND_ERROR: {account_name} -> {recipient}: {err_msg}")
-            return False
+        except FloodWait as error:
+            self.failed_accounts.add(account_name)
+            if not getattr(error, 'partial_delivery', False):
+                self.broadcast_state.release_rejected_attempt(account_name, recipient)
+            self.log.emit(f"{account_name}: {error}")
+        except (PeerFlood, UncertainDelivery) as error:
+            self.failed_accounts.add(account_name)
+            if isinstance(error, PeerFlood):
+                self.broadcast_state.mark_account_failed(account_name)
+                self.broadcast_state.save()
+            self.log.emit(f"{account_name}: {error}")
+        except Exception as error:
+            self.log.emit(f"{account_name}: {error}")
+        self.sent_fail += 1
+        return False
 
     def _wait_with_check(self, delay: float):
         """Ожидание в рабочем потоке без использования Qt-таймеров."""
@@ -1511,17 +610,29 @@ class OptimizedBroadcastWorker(QThread):
 
         # Закрываем все активные клиенты
         for name in list(self.active_clients.keys()):
-            self._release_client(name)
+            try:
+                self._release_client(name)
+            except Exception as error:
+                self.log.emit(f"{name}: {error}")
 
         # Очищаем mutex'ы
         self.client_locks.clear()
 
-        self.log.emit("✅ Все соединения закрыты")
+        if not self.active_clients:
+            self.log.emit("✅ Все соединения закрыты")
         import gc
         gc.collect()
 
     def _generate_report(self):
         """Генерирует итоговый отчет."""
+        if self.dry_run:
+            status = "Пробный запуск остановлен" if self._stop_requested else "Пробный запуск завершён"
+            self.log.emit(
+                f"<hr><b>{status}</b><br>"
+                f"<b>Проверено в пробном режиме:</b> {self.previewed} из {self.total_leads}<br>"
+                "Сообщения не отправлялись и не планировались."
+            )
+            return status
         report_lines = [
             "<hr>",
             f"<b>📊 СТАТИСТИКА РАССЫЛКИ</b>",
@@ -1529,24 +640,11 @@ class OptimizedBroadcastWorker(QThread):
         ]
 
         if self.scheduled_params:
-            # Проверяем, были ли скорректированы времена
-            current_utc = datetime.datetime.now(datetime.timezone.utc)
-            start_utc = self.scheduled_params['start_datetime_utc']
-
-            if start_utc < current_utc:
-                schedule_status = "⚠️ Время скорректировано (начало в прошлом)"
-            elif self.schedule_corrected > 0:
-                schedule_status = f"⚠️ {self.schedule_corrected} планирований скорректировано"
-            else:
-                schedule_status = "✅ Планирование выполнено"
-
             report_lines.extend([
                 f"<b>Запланировано к отправке:</b> {self.sent_ok}",
                 f"<b>Ошибок планирования:</b> {self.sent_fail}",
-                f"<b>Скорректировано планирований:</b> {self.schedule_corrected}",
-                f"<b>Начало отправки:</b> {self.scheduled_params['start_datetime_local'].strftime('%d.%m.%Y %H:%M')} ({self.scheduled_params['timezone_name']})",
+                f"<b>Заданное время начала:</b> {self.scheduled_params['start_datetime_local'].strftime('%d.%m.%Y %H:%M')} ({self.scheduled_params['timezone_name']})",
                 f"<b>Интервал между сообщениями:</b> {self.scheduled_params['message_delay_minutes']} мин",
-                f"<b>Статус планирования:</b> {schedule_status}",
             ])
         else:
             report_lines.extend([
@@ -1559,12 +657,13 @@ class OptimizedBroadcastWorker(QThread):
 
         self.log.emit("<br>".join(report_lines))
 
-        if self.scheduled_params:
-            completion_msg = "<b>🏁 Планирование завершено! Сообщения будут отправлены Telegram в указанное время</b>"
-        else:
-            completion_msg = "<b>🏁 Рассылка завершена!</b>"
-
-        self.log.emit(completion_msg if not self._stop_requested else "<b>⏹️  Рассылка остановлена</b>")
+        status = "Планирование завершено" if self.scheduled_params else "Рассылка завершена"
+        if self._stop_requested:
+            status = "Очередь остановлена"
+        elif self.sent_fail:
+            status += " с ошибками"
+        self.log.emit(f"<b>{status}</b>")
+        return status
 
 class ChatListWorker(QThread):
     partial = pyqtSignal(list)
@@ -1580,37 +679,25 @@ class ChatListWorker(QThread):
     def run(self):
         cli = None
         try:
-            session_name = self.account_data['session_name']
-            api_id = self.account_data['api_id']
-            api_hash = self.account_data['api_hash']
-            cli = open_client(session_name, api_id, api_hash)
+            cli = client_for_account(self.account_data)
+            cli.cancelled = self.isInterruptionRequested
+            cli.start()
             me = cli.get_me()
 
             # Сбор диалогов с прогрессивной выдачей
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-
-                async def _collect_progressive():
-                    collected = 0
-                    batch_dialogs = []
-                    async for d in cli.get_dialogs():
-                        batch_dialogs.append(d)
-                        collected += 1
-                        if self.max_items and collected >= self.max_items:
-                            break
-                        if len(batch_dialogs) >= self.batch_size:
-                            chats_partial = self._dialogs_to_chats(cli, me.id, batch_dialogs)
-                            if chats_partial:
-                                self.partial.emit(chats_partial)
-                            batch_dialogs = []
-                    # остаток
-                    if batch_dialogs:
+                batch_dialogs = []
+                for dialog in islice(cli.get_dialogs(), self.max_items):
+                    batch_dialogs.append(dialog)
+                    if len(batch_dialogs) >= self.batch_size:
                         chats_partial = self._dialogs_to_chats(cli, me.id, batch_dialogs)
                         if chats_partial:
                             self.partial.emit(chats_partial)
-
-                loop.run_until_complete(_collect_progressive())
+                        batch_dialogs = []
+                if batch_dialogs:
+                    chats_partial = self._dialogs_to_chats(cli, me.id, batch_dialogs)
+                    if chats_partial:
+                        self.partial.emit(chats_partial)
             except Exception as e:
                 self.error.emit(f"Ошибка загрузки чатов: {e}")
                 return
@@ -1629,11 +716,7 @@ class ChatListWorker(QThread):
                             cli.disconnect()
                         except Exception:
                             pass
-                    if hasattr(cli, "_file_lock"):
-                        try:
-                            cli._file_lock.release()
-                        except Exception:
-                            pass
+
             except Exception:
                 pass
 
@@ -1803,7 +886,7 @@ class ChatPickerDialog(QDialog):
                 if ch.get('can_write') is False:
                     prefix = "🚫 "
                 item = QListWidgetItem(f"{prefix}{ch['title']}{disp_username}\n{ch['address']}")
-                item.setData(Qt.ItemDataRole.UserRole, ch['address'])
+                item.setData(Qt.ItemDataRole.UserRole, str(ch['id']))
                 if ch.get('hint'):
                     item.setToolTip(ch['hint'])
                 self.list.addItem(item)
@@ -1943,6 +1026,19 @@ class TelegramApp(QMainWindow):
         self.load_accounts()
         self.load_broadcast_accounts()
         
+    def closeEvent(self, event):
+        auth = getattr(self, 'worker', None)
+        if auth and auth.isRunning():
+            auth.cancel()
+            if not auth.wait(35000):
+                event.ignore()
+                return
+        mini = getattr(self, 'mini_broadcast_widget', None)
+        if mini and not mini.shutdown():
+            event.ignore()
+            return
+        event.accept()
+
     def _set_application_icon(self):
         """Устанавливает иконку приложения с проверкой существования файла."""
         import os
@@ -1995,6 +1091,8 @@ class TelegramApp(QMainWindow):
         try:
             if self.tabs.widget(index) is self.broadcast_tab:
                 self.reload_scripts_list()
+            elif self.tabs.widget(index) is self.chats_broadcast_tab:
+                self.mini_broadcast_widget.load_accounts()
         except Exception:
             pass
 
@@ -2016,6 +1114,7 @@ class TelegramApp(QMainWindow):
         api_hash_layout = QHBoxLayout()
         api_hash_label = QLabel("API Hash:")
         self.api_hash_input = QLineEdit()
+        self.api_hash_input.setEchoMode(QLineEdit.EchoMode.Password)
         api_hash_layout.addWidget(api_hash_label)
         api_hash_layout.addWidget(self.api_hash_input)
         form_layout.addLayout(api_hash_layout)
@@ -2039,9 +1138,15 @@ class TelegramApp(QMainWindow):
         # Кнопка добавления
         add_button = QPushButton("Добавить аккаунт")
         add_button.setProperty("role", "success")
-        add_button.clicked.connect(self.add_account)
+        add_button.clicked.connect(lambda: self.add_account())
         self.add_account_button = add_button
         form_layout.addWidget(add_button)
+        qr_button = QPushButton("Войти через QR")
+        qr_button.clicked.connect(lambda: self.add_account(qr_login=True))
+        form_layout.addWidget(qr_button)
+        reauth_button = QPushButton("Повторно подключить выбранный аккаунт")
+        reauth_button.clicked.connect(self.reauthorize_account)
+        form_layout.addWidget(reauth_button)
         
         layout.addLayout(form_layout)
         
@@ -2105,8 +1210,7 @@ class TelegramApp(QMainWindow):
                     if idx < len(accs):
                         import re as _re
                         accs[idx]['name'] = _re.sub(r'\s+', ' ', new_name.strip())
-                    with open('accounts.json', 'w', encoding='utf-8') as f:
-                        json.dump(accs, f, ensure_ascii=False, indent=2)
+                    atomic_json('accounts.json', accs)
                     refresh_accounts_list()
                     self.load_broadcast_accounts()
                     # Инвалидация кэша чатов по всем сессиям (имя менялось)
@@ -2119,6 +1223,10 @@ class TelegramApp(QMainWindow):
                     QMessageBox.warning(self, "Ошибка", str(e))
 
         def delete_account():
+            mini = getattr(self, 'mini_broadcast_widget', None)
+            if mini and mini.worker and mini.worker.isRunning():
+                QMessageBox.warning(self, 'Аккаунты', 'Остановите текущую очередь перед удалением аккаунта')
+                return
             idx = selected_index()
             if idx < 0:
                 return
@@ -2129,8 +1237,7 @@ class TelegramApp(QMainWindow):
                     accs = json.load(f)
                 if idx < len(accs):
                     removed = accs.pop(idx)
-                with open('accounts.json', 'w', encoding='utf-8') as f:
-                    json.dump(accs, f, ensure_ascii=False, indent=2)
+                atomic_json('accounts.json', accs)
                 refresh_accounts_list()
                 self.load_broadcast_accounts()
                 # Инвалидируем кэш чатов по удаленной сессии
@@ -2147,57 +1254,81 @@ class TelegramApp(QMainWindow):
         rename_acc_btn.clicked.connect(rename_account)
         del_acc_btn.clicked.connect(delete_account)
 
-    def _check_resume_possibility(self) -> Optional[Dict]:
-        """Check if there are any resumable broadcast sessions.
-
-        Returns:
-            Session info dict or None if no resumable sessions found
-        """
-        from broadcast_state import BroadcastState
+    def choose_resume(self):
         candidates = BroadcastState.find_resume_candidates()
-        return candidates[0] if candidates else None
-
-    def _resume_broadcast(self, session_id: str):
-        """Resume a broadcast session.
-
-        Args:
-            session_id: Session ID to resume
-        """
-        from broadcast_state import BroadcastState
-
-        # Load broadcast state
-        state = BroadcastState.load(session_id)
-        if not state:
-            QMessageBox.warning(self, "Ошибка", "Не удалось загрузить состояние рассылки")
+        if not candidates:
+            QMessageBox.information(self, 'Очередь', 'Нет сохранённых очередей для продолжения')
             return
-
-        # Show resume info
-        stats = state.get_stats()
-        QMessageBox.information(
-            self, "Возобновление рассылки",
-            f"Возобновляем рассылку:\n"
-            f"• Отправлено: {stats['total_sent']}\n"
-            f"• Активных аккаунтов: {stats['active_accounts']}\n"
-            f"• Начало: {stats['start_time']}\n"
-            f"• Сессия: {session_id[:8]}..."
-        )
-
-        # Start broadcast with loaded state
-        self.start_broadcast_with_state(state)
-
-    def start_broadcast_with_state(self, broadcast_state):
-        """Start broadcast with pre-loaded state for resume functionality.
-
-        Args:
-            broadcast_state: BroadcastState instance with resume data
-        """
-        # This is a simplified version - in practice would need more integration
-        # For now, just show that resume is not fully implemented
-        QMessageBox.information(
-            self, "Возобновление",
-            "Функция возобновления рассылки находится в разработке.\n"
-            "Пока что начнется новая рассылка."
-        )
+        labels = [f"{item['session_id']} | {item['message_preview']}" for item in candidates]
+        choice, accepted = QInputDialog.getItem(self, 'Продолжить очередь', 'Сохранённая очередь', labels, editable=False)
+        if not accepted:
+            return
+        state = BroadcastState.load(candidates[labels.index(choice)]['session_id'])
+        if not state or not state.options:
+            QMessageBox.warning(self, 'Очередь', 'Старая очередь сохранена. Автоматическое продолжение небезопасно.')
+            return
+        try:
+            with open('accounts.json', encoding='utf-8') as file:
+                current = {account_session_name(account): account for account in json.load(file)}
+            accounts = []
+            for saved in state.accounts_info:
+                account = current.get(saved['session_name'])
+                if not account:
+                    raise ValueError('В очереди есть удалённый аккаунт')
+                accounts.append({**account, 'session_name': saved['session_name'], 'name': saved['name'], 'recipients': saved['recipients']})
+            options = state.options
+            if options['kind'] == 'main':
+                schedule = dict(options['schedule'])
+                for field in ('start_datetime_utc', 'start_datetime_local'):
+                    if field in schedule:
+                        schedule[field] = datetime.datetime.fromisoformat(schedule[field])
+                worker = OptimizedBroadcastWorker(accounts, '', options['media_files'], options['delay_min'], options['delay_max'], schedule or None,
+                                                  options.get('floodwait_auto_wait', False), options.get('floodwait_max_wait', 60),
+                                                  options.get('floodwait_exclude_threshold', 300))
+            elif options['kind'] == 'mini':
+                from mini_broadcast import MiniBroadcastWorker
+                schedule = datetime.datetime.fromisoformat(options['schedule']) if options['schedule'] else None
+                worker = MiniBroadcastWorker(accounts, '', options['delay_min'], options['delay_max'], options['disable_preview'], options['media_files'], schedule)
+            else:
+                raise ValueError('Неизвестный формат очереди')
+            worker.broadcast_state = state
+            worker.session_id = state.session_id
+            worker.message = state.message
+            remaining = sum(len(state.get_unattempted_messages(account['name'], account['recipients']))
+                            for account in accounts if not state.is_account_failed(account['name']))
+            unknown = len(state.attempted_messages - state.sent_messages)
+            if not remaining:
+                QMessageBox.information(self, 'Очередь', f'Новых получателей нет. Требуют проверки: {unknown}')
+                return
+            if QMessageBox.question(self, 'Подтвердить продолжение',
+                                    f'Продолжить отправку оставшимся получателям ({remaining})? Неопределённых попыток: {unknown}.',
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            worker.failed_accounts = set(state.failed_accounts)
+            dialog = QDialog(self)
+            dialog.setWindowTitle('Продолжение очереди')
+            layout = QVBoxLayout(dialog)
+            log = QTextEdit()
+            log.setReadOnly(True)
+            layout.addWidget(log)
+            progress = QProgressBar()
+            layout.addWidget(progress)
+            stop = QPushButton('Остановить')
+            layout.addWidget(stop)
+            worker.log.connect(log.append)
+            worker.progress.connect(lambda value, status: progress.setValue(value))
+            stop.clicked.connect(worker.stop)
+            dialog.rejected.connect(worker.stop)
+            worker.finished.connect(lambda: stop.setText('Закрыть'))
+            worker.finished.connect(lambda: stop.clicked.connect(dialog.accept))
+            worker.start()
+            dialog.exec()
+            if worker.isRunning():
+                worker.stop()
+                worker.wait()
+        except Exception as error:
+            QMessageBox.warning(self, 'Очередь', str(error))
 
     def setup_broadcast_tab(self):
         outer_layout = QVBoxLayout(self.broadcast_tab)
@@ -2646,7 +1777,7 @@ class TelegramApp(QMainWindow):
             return
         # Берём именно HTML-код, чтобы сохранить форматирование
         message = self.script_preview.toHtml()
-        if not message.strip():
+        if not self.script_preview.toPlainText().strip() and not self.selected_media_files:
             QMessageBox.warning(self, "Скрипты", "Выбранный скрипт пуст")
             return
         try:
@@ -2675,14 +1806,10 @@ class TelegramApp(QMainWindow):
                     QMessageBox.warning(self, "Ошибка", f"Не указаны получатели для {acc['name']}")
                     return
                 # Используем сохранённое имя сессии, если есть, иначе дефолт по номеру
-                session_name = acc.get('session_name') or str(user_file('sessions', acc['phone'].replace('+', '').replace(' ', '')))
-                accounts_info.append({
-                    "session_name": session_name,
-                    "api_id": acc['api_id'],
-                    "api_hash": acc['api_hash'],
-                    "name": acc['name'],
-                    "recipients": recs
-                })
+                accounts_info.append({**acc, 'session_name': account_session_name(acc), 'recipients': recs})
+        if len({account["name"] for account in accounts_info}) != len(accounts_info):
+            QMessageBox.warning(self, "Ошибка", "Имена аккаунтов в очереди должны быть уникальными")
+            return
         if not accounts_info:
             QMessageBox.warning(self, "Ошибка", "Не выбран ни один аккаунт")
             return
@@ -2727,15 +1854,8 @@ class TelegramApp(QMainWindow):
                 # Проверяем, что время начала не в прошлом
                 current_utc = datetime.datetime.now(datetime.timezone.utc)
                 if start_datetime_utc < current_utc:
-                    # Предупреждаем пользователя, но позволяем продолжить
-                    time_diff = current_utc - start_datetime_utc
-                    hours_passed = time_diff.total_seconds() / 3600
-                    warning_msg = f"Время начала уже прошло ({hours_passed:.1f} часов назад).\n\nСообщения будут отправлены немедленно.\n\nПродолжить?"
-                    reply = QMessageBox.question(self, "Время в прошлом", warning_msg,
-                                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                               QMessageBox.StandardButton.No)
-                    if reply == QMessageBox.StandardButton.No:
-                        return
+                    QMessageBox.warning(self, 'Ошибка', 'Время отложенной отправки должно быть в будущем')
+                    return
 
                 # Парсим задержку между сообщениями
                 message_delay_minutes = int(self.message_delay_input.text())
@@ -2781,7 +1901,7 @@ class TelegramApp(QMainWindow):
 
         # Диалог логов
         dlg = QDialog(self)
-        dlg.setWindowTitle("Логи рассылки")
+        dlg.setWindowTitle("Пробный запуск" if self.dry_run_checkbox.isChecked() else "Логи рассылки")
         dlg.setMinimumSize(640, 420)
         dlg_layout = QVBoxLayout(dlg)
         dlg_layout.setContentsMargins(14, 14, 14, 14)
@@ -2879,9 +1999,6 @@ class TelegramApp(QMainWindow):
 
         def done():
             nonlocal is_finished
-            log_view.append("<b>Завершено</b>")
-            self.progress_bar.setValue(100)
-            self.progress_bar.setFormat("Завершено %p%")
             is_finished = True
             action_btn.setEnabled(True)
             action_btn.setText("Закрыть")
@@ -2895,8 +2012,8 @@ class TelegramApp(QMainWindow):
                 pass
 
             # Завершение резерва квоты (commit/rollback)
-            end_dt = datetime.datetime.now()
-            fname = f"Рассылка_{start_dt.strftime('%d.%m.%Y')}_{start_dt.strftime('%H:%M')}-{end_dt.strftime('%H:%M')}.html"
+            kind = "Проба" if worker.dry_run else "Рассылка"
+            fname = f"{kind}_{start_dt:%d.%m.%Y_%H-%M-%S_%f}.html"
             pathlib.Path('broadcast_logs').mkdir(exist_ok=True)
             with open(os.path.join('broadcast_logs', fname), 'w', encoding='utf-8') as f:
                 f.write(log_view.toHtml())
@@ -2925,8 +2042,12 @@ class TelegramApp(QMainWindow):
                 dlg.accept()
 
         action_btn.clicked.connect(on_action_click)
+        dlg.rejected.connect(worker.stop)
         worker.start()
         dlg.exec()
+        if worker.isRunning():
+            worker.stop()
+            worker.wait()
 
     def setup_chats_broadcast_tab(self):
         try:
@@ -3108,6 +2229,9 @@ class TelegramApp(QMainWindow):
         refresh_btn.clicked.connect(self.reload_history)
         top_bar.addStretch()
         top_bar.addWidget(refresh_btn)
+        resume_btn = QPushButton("Продолжить очередь")
+        resume_btn.clicked.connect(self.choose_resume)
+        top_bar.addWidget(resume_btn)
         layout.addLayout(top_bar)
         
         # Список логов
@@ -3279,329 +2403,116 @@ class TelegramApp(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Ошибка", f"Не удалось загрузить аккаунты: {str(e)}")
     
-    def save_account(self, account_data):
-        try:
-            accounts = []
-            if os.path.exists('accounts.json'):
-                with open('accounts.json', 'r', encoding='utf-8') as f:
-                    accounts = json.load(f)
-            
-            # Добавляем *новый* аккаунт даже если номер уже есть –
-            # это позволяет хранить несколько сессий на один телефон.
-            accounts.append(account_data)
-            
-            with open('accounts.json', 'w', encoding='utf-8') as f:
-                json.dump(accounts, f, ensure_ascii=False, indent=2)
-                
-            self.load_accounts()
-            # Также обновим вкладку «Рассылка», если она есть
-            if hasattr(self, "broadcast_accounts_layout"):
-                self.load_broadcast_accounts()
-        except Exception as e:
-            QMessageBox.warning(self, "Ошибка", f"Не удалось сохранить аккаунт: {str(e)}")
-    
-    def add_account(self):
-        # Предотвращаем одновременные попытки авторизации
+    def save_account(self, account_data, replacement=None):
+        accounts = []
+        if os.path.exists('accounts.json'):
+            with open('accounts.json', 'r', encoding='utf-8') as file:
+                accounts = json.load(file)
+        if replacement is None:
+            accounts.append(store_account_api_hash(account_data))
+        else:
+            index, original = replacement
+            if index >= len(accounts) or accounts[index] != original:
+                raise ValueError('Selected account changed during authorization')
+            accounts[index] = store_account_api_hash(account_data)
+        atomic_json('accounts.json', accounts)
+        self.load_accounts()
+        if hasattr(self, 'broadcast_accounts_layout'):
+            self.load_broadcast_accounts()
+        if hasattr(self, 'mini_broadcast_widget'):
+            self.mini_broadcast_widget.load_accounts()
+
+    def reauthorize_account(self):
+        index = self.accounts_list.currentRow()
+        if index < 0:
+            return
+        with open('accounts.json', encoding='utf-8') as stream:
+            account = json.load(stream)[index]
+        self.add_account(qr_login=True, existing=(index, account))
+
+    def add_account(self, qr_login=False, existing=None):
         if getattr(self, 'is_auth_in_progress', False):
-            QMessageBox.information(self, "Авторизация", "Процесс авторизации уже запущен. Дождитесь завершения или отмените текущую попытку.")
             return
-        api_id = self.api_id_input.text()
-        api_hash = self.api_hash_input.text()
-        phone = self.phone_input.text()
-        name = self.name_input.text()
-        if not all([api_id, api_hash, phone]):
-            QMessageBox.warning(self, "Ошибка", "Заполните все поля")
+        import uuid
+        if existing is not None:
+            self.account_data = dict(existing[1])
+        else:
+            self.account_data = dict(api_id=self.api_id_input.text(), api_hash=self.api_hash_input.text(),
+                                     phone=self.phone_input.text().strip(), name=self.name_input.text().strip(),
+                                     session_name=str(user_file('sessions', uuid.uuid4().hex)))
+        account = self.account_data
+        try:
+            account['session_name'] = account_session_name(account)
+            api_id = int(account['api_id'])
+            api_hash = account_api_hash(account)
+            if api_id <= 0 or not api_hash or (not qr_login and not account.get('phone')):
+                raise ValueError
+        except (ValueError, KeyError, RPCError):
+            QMessageBox.warning(self, 'Ошибка', 'Введите API ID, API Hash и номер для входа по телефону')
             return
-        try:
-            api_id = int(api_id)
-        except ValueError:
-            QMessageBox.warning(self, "Ошибка", "API ID должен быть числом")
-            return
-        # Нормализуем пробелы в имени, чтобы избежать проблем форматирования/отображения
-        try:
-            import re as _re
-            name = _re.sub(r'\s+', ' ', (name or '').strip())
-        except Exception:
-            name = (name or '').strip()
-        # Генерируем уникальное имя сессии, чтобы один номер мог иметь несколько сессий
-        sessions_dir = user_file('sessions')
-        try:
-            sessions_dir.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
-        phone_base = phone.replace('+', '').replace(' ', '')
-        unique_base = phone_base
-        try:
-            # Собираем уже занятые имена сессий из accounts.json
-            existing_session_names = set()
-            if os.path.exists('accounts.json'):
-                with open('accounts.json', 'r', encoding='utf-8') as f:
-                    for _acc in json.load(f):
-                        if isinstance(_acc, dict) and 'session_name' in _acc:
-                            existing_session_names.add(_acc['session_name'])
-        except Exception:
-            existing_session_names = set()
-        # Также учитываем реально существующие файлы сессий/локи, чтобы не конфликтовать с активными клиентами
-        existing_session_files = set()
-        try:
-            for fname in os.listdir(sessions_dir):
-                if fname.endswith('.session') or fname.endswith('.lock'):
-                    base = fname.replace('.session','').replace('.lock','')
-                    existing_session_files.add(str(user_file('sessions', base)))
-        except Exception:
-            pass
-        idx = 1
-        while True:
-            candidate = str(user_file('sessions', unique_base))
-            if candidate not in existing_session_names and candidate not in existing_session_files:
-                session_name = candidate
-                break
-            idx += 1
-            unique_base = f"{phone_base}-{idx}"
-        self.account_data = {
-            'api_id': str(api_id),
-            'api_hash': api_hash,
-            'phone': phone,
-            'name': name,
-            'session_name': session_name
-        }
-
-        # Создаем диалог авторизации с progress bar
-        self.auth_dialog = QDialog(self)
-        self.auth_dialog.setWindowTitle("Авторизация аккаунта")
-        self.auth_dialog.setModal(True)
-        self.auth_dialog.setMinimumWidth(420)
-        auth_layout = QVBoxLayout(self.auth_dialog)
-        auth_layout.setContentsMargins(14, 14, 14, 14)
-        auth_layout.setSpacing(10)
-
-        # Progress bar для авторизации
-        self.auth_progress_bar = QProgressBar()
-        self.auth_progress_bar.setMinimumHeight(22)
-        self.auth_progress_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.auth_progress_bar.setRange(0, 100)
-        self.auth_progress_bar.setValue(0)
-        self.auth_progress_bar.setFormat("Подготовка... %p%")
-        auth_layout.addWidget(self.auth_progress_bar)
-
-        # Метка статуса
-        self.auth_status_label = QLabel("Начинаем авторизацию...")
-        auth_layout.addWidget(self.auth_status_label)
-
-        # Кнопка отмены
-        cancel_btn = QPushButton("Отмена")
-        cancel_btn.setProperty("role", "secondary")
-        def on_cancel():
-            try:
-                if hasattr(self, 'worker') and self.worker is not None:
-                    self.worker.cancel()
-            except Exception:
-                pass
-            try:
-                if self.auth_dialog.isVisible():
-                    self.auth_dialog.reject()
-            except Exception:
-                pass
-        cancel_btn.clicked.connect(on_cancel)
-        auth_layout.addWidget(cancel_btn)
-
-        # Если предыдущий worker ещё существует – просим его отмениться
-        try:
-            if hasattr(self, 'worker') and self.worker is not None and self.worker.isRunning():
-                self.worker.cancel()
-        except Exception:
-            pass
-        # Отмечаем старт авторизации и дизейблим кнопку добавления
+        account['tdlib_session_name'] = str(user_file('tdlib-auth', uuid.uuid4().hex))
         self.is_auth_in_progress = True
-        try:
-            if hasattr(self, 'add_account_button'):
-                self.add_account_button.setEnabled(False)
-        except Exception:
-            pass
-
-        self.worker = TelegramAuthWorker(session_name, api_id, api_hash, phone)
-        self.worker.finished.connect(self.handle_auth_response)
-
-        # Подключаем сигнал прогресса
-        def update_auth_progress(value, text):
-            self.auth_progress_bar.setValue(value)
-            self.auth_progress_bar.setFormat(f"{text} %p%")
-            self.auth_status_label.setText(text)
-
-        self.worker.progress.connect(update_auth_progress)
+        self.auth_replacement = existing
+        self.auth_dialog = QDialog(self)
+        self.auth_dialog.setModal(True)
+        self.auth_dialog.setWindowTitle('Авторизация Telegram')
+        layout = QVBoxLayout(self.auth_dialog)
+        self.auth_status_label = QLabel('Подключение…')
+        layout.addWidget(self.auth_status_label)
+        self.qr_label = QLabel()
+        layout.addWidget(self.qr_label)
+        cancel_button = QPushButton('Отмена')
+        cancel_button.clicked.connect(self.auth_dialog.reject)
+        layout.addWidget(cancel_button)
+        self.worker = TelegramAuthWorker(account['tdlib_session_name'], api_id, api_hash, account.get('phone', ''), qr_login, account.get('user_id'))
+        self.worker.qr.connect(self.display_auth_qr)
+        self.worker.result.connect(self.handle_auth_response)
+        self.auth_dialog.rejected.connect(self.worker.cancel)
+        self.worker.finished.connect(self.auth_finished)
         self.worker.start()
+        self.auth_dialog.show()
 
-        # Показываем диалог
-        # Только пользовательная отмена (reject) должна отменять worker и разблокировать кнопку.
-        def on_dialog_rejected():
-            try:
-                if hasattr(self, 'worker') and self.worker is not None and self.worker.isRunning():
-                    self.worker.cancel()
-            except Exception:
-                pass
-            self.is_auth_in_progress = False
-            try:
-                if hasattr(self, 'add_account_button'):
-                    self.add_account_button.setEnabled(True)
-            except Exception:
-                pass
+    def display_auth_qr(self, link):
+        import io
+        import qrcode
+        from PyQt6.QtGui import QPixmap
+        buffer = io.BytesIO()
+        qrcode.make(link).save(buffer, format='PNG')
+        pixmap = QPixmap()
+        pixmap.loadFromData(buffer.getvalue())
+        self.qr_label.setPixmap(pixmap)
+        self.auth_status_label.setText('Telegram → Settings → Devices → Link Desktop Device')
 
-        self.auth_dialog.rejected.connect(on_dialog_rejected)
-        self.auth_dialog.exec()
-    
-    def handle_auth_response(self, success, msg, extra):
-        # Не сбрасываем флаги для промежуточных шагов (NEED_CODE / NEED_PASSWORD).
-        # Флаги и кнопки сбрасываются только при финальном результате или явной отмене.
-        if not success:
-            # Закрываем диалог авторизации при ошибке
-            if hasattr(self, 'auth_dialog') and self.auth_dialog.isVisible():
-                self.auth_dialog.accept()
-
-            if msg == 'PHONE_CODE_EXPIRED':
-                QMessageBox.information(self, "Код истёк", "Запрошен новый код. Проверьте Telegram/SMS и введите новый код.")
-                # Сразу запрашиваем новый код
-                dialog = AuthDialog(self)
-                if dialog.exec() == QDialog.DialogCode.Accepted:
-                    code = dialog.code_input.text().strip()
-                    if not code.isdigit():
-                        QMessageBox.warning(self, "Ошибка", "Код должен содержать только цифры")
-                        return
-                    self.worker.submit_code.emit(code)
+    def handle_auth_response(self, success, message, extra):
+        if message in ('NEED_CODE', 'NEED_PASSWORD'):
+            password = message == 'NEED_PASSWORD'
+            dialog = PasswordDialog(self.auth_dialog) if password else AuthDialog(self.auth_dialog)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self.worker.cancel()
                 return
-            elif msg.startswith('FLOOD_WAIT_'):
-                seconds = msg.split('_')[-1]
-                QMessageBox.warning(self, "FloodWait", f"Telegram просит подождать {seconds} секунд перед повторной отправкой кода. Попробуйте позже.")
-                # Финальный фейл — разблокируем
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-            elif msg == 'PHONE_NUMBER_INVALID':
-                QMessageBox.warning(self, "Номер", "Неверный номер телефона. Проверьте формат, например +7XXXXXXXXXX")
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-                return
-            elif msg == 'API_ID_INVALID':
-                QMessageBox.warning(self, "API ID", "Неверный API ID. Проверьте значение")
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-                return
-            elif msg == 'API_HASH_INVALID':
-                QMessageBox.warning(self, "API Hash", "Неверный API Hash. Проверьте значение")
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-                return
-            elif msg == 'PHONE_CODE_INVALID':
-                # Неверный код – просим ещё раз
-                QMessageBox.warning(self, "Неверный код", "Введён неверный код. Попробуйте ещё раз.")
-                dialog = AuthDialog(self)
-                if dialog.exec() == QDialog.DialogCode.Accepted:
-                    code = dialog.code_input.text().strip()
-                    if not code.isdigit():
-                        QMessageBox.warning(self, "Ошибка", "Код должен содержать только цифры")
-                        return
-                    self.worker.submit_code.emit(code)
-                return
-            elif msg == 'PASSWORD_INVALID':
-                QMessageBox.warning(self, "Пароль", "Неверный пароль 2FA. Попробуйте ещё раз.")
-                dialog = PasswordDialog(self)
-                if dialog.exec() == QDialog.DialogCode.Accepted:
-                    pwd = dialog.password_input.text()
-                    if not pwd:
-                        QMessageBox.warning(self, "Ошибка", "Введите пароль 2FA")
-                        return
-                    self.worker.submit_password.emit(pwd)
-                return
+            if password:
+                self.worker.submit_password.emit(dialog.password_input.text())
             else:
-                QMessageBox.warning(self, "Ошибка", f"Ошибка авторизации: {msg}")
-                # Финальный фейл — разблокируем
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
+                self.worker.submit_code.emit(dialog.code_input.text())
             return
-
-        if msg == 'NEED_CODE':
-            # Закрываем диалог авторизации и показываем диалог для ввода кода
-            if hasattr(self, 'auth_dialog') and self.auth_dialog.isVisible():
-                self.auth_dialog.accept()
-
-            dialog = AuthDialog(self)
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                code = dialog.code_input.text().strip()
-                if not code.isdigit():
-                    QMessageBox.warning(self, "Ошибка", "Код должен содержать только цифры")
-                    return
-                self.worker.submit_code.emit(code)
-            else:
-                # Пользователь отменил ввод кода – прекращаем авторизацию
-                try:
-                    if hasattr(self, 'worker') and self.worker is not None and self.worker.isRunning():
-                        self.worker.cancel()
-                except Exception:
-                    pass
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-        elif msg == 'NEED_PASSWORD':
-            # Закрываем диалог авторизации и показываем диалог для ввода пароля
-            if hasattr(self, 'auth_dialog') and self.auth_dialog.isVisible():
-                self.auth_dialog.accept()
-
-            dialog = PasswordDialog(self)
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                password = dialog.password_input.text()
-                if not password:
-                    QMessageBox.warning(self, "Ошибка", "Введите пароль 2FA")
-                    return
-                self.worker.submit_password.emit(password)
-            else:
-                # Пользователь отменил ввод пароля – прекращаем авторизацию
-                try:
-                    if hasattr(self, 'worker') and self.worker is not None and self.worker.isRunning():
-                        self.worker.cancel()
-                except Exception:
-                    pass
-                self.is_auth_in_progress = False
-                try:
-                    if hasattr(self, 'add_account_button'):
-                        self.add_account_button.setEnabled(True)
-                except Exception:
-                    pass
-        elif msg == 'SUCCESS':
-            # Закрываем диалог авторизации при успехе
-            if hasattr(self, 'auth_dialog') and self.auth_dialog.isVisible():
-                self.auth_dialog.accept()
-
-            self.save_account(self.account_data)
-            QMessageBox.information(self, "Успех", "Аккаунт успешно добавлен")
-            # Финальный успех — разблокируем
-            self.is_auth_in_progress = False
+        self.auth_dialog.accept()
+        if success:
             try:
-                if hasattr(self, 'add_account_button'):
-                    self.add_account_button.setEnabled(True)
-            except Exception:
-                pass
-    
+                self.account_data['phone'] = extra['phone']
+                self.account_data['name'] = self.account_data.get('name') or extra['name']
+                self.account_data['user_id'] = extra['user_id']
+                self.save_account(self.account_data, self.auth_replacement)
+            except Exception as error:
+                QMessageBox.warning(self, 'Ошибка', f'Не удалось сохранить аккаунт: {error}')
+                return
+            QMessageBox.information(self, 'Успех', 'Аккаунт подключён')
+        elif message != 'CANCELLED':
+            QMessageBox.warning(self, 'Авторизация', message)
+
+    def auth_finished(self):
+        self.is_auth_in_progress = False
+        self.auth_dialog.accept()
+
     def send_messages(self):
         """
         LEGACY METHOD - Не использовать в основном потоке!
@@ -3632,7 +2543,8 @@ class TelegramApp(QMainWindow):
             for acc in accounts:
                 session_name = acc.get('session_name') or str(user_file('sessions', acc['phone'].replace('+', '').replace(' ', '')))
                 try:
-                    app_client = open_client(session_name, acc['api_id'], acc['api_hash'])
+                    app_client = client_for_account(acc)
+                    app_client.start()
                     
                     def norm(r:str):
                         r=r.strip().replace('https://t.me/','').replace('http://t.me/','').replace('t.me/','')
@@ -3899,55 +2811,9 @@ class TelegramApp(QMainWindow):
 
 # --- Utility functions ---
 
-def cleanup_temp_files():
-    """Очистка временных файлов сессий и мусора."""
-    import shutil
-    try:
-        user_data_dir = USER_DATA_DIR
+def _dbg(msg):
+    logging.debug(msg)
 
-        # Очищаем старые файлы сессий (старше 30 дней)
-        sessions_dir = os.path.join(user_data_dir, 'sessions')
-        if os.path.exists(sessions_dir):
-            for filename in os.listdir(sessions_dir):
-                if filename.endswith('.session'):
-                    filepath = os.path.join(sessions_dir, filename)
-                    try:
-                        # Проверяем возраст файла
-                        file_age_days = (time.time() - os.path.getmtime(filepath)) / (24 * 3600)
-                        if file_age_days > 30:
-                            os.remove(filepath)
-                            _dbg(f"Удален старый файл сессии: {filename}")
-                    except Exception as e:
-                        _dbg(f"Ошибка при удалении {filename}: {e}")
-
-        # Очищаем старые логи рассылки (старше 90 дней)
-        logs_dir = os.path.join(user_data_dir, 'broadcast_logs')
-        if os.path.exists(logs_dir):
-            for filename in os.listdir(logs_dir):
-                if filename.endswith('.html'):
-                    filepath = os.path.join(logs_dir, filename)
-                    try:
-                        file_age_days = (time.time() - os.path.getmtime(filepath)) / (24 * 3600)
-                        if file_age_days > 90:
-                            os.remove(filepath)
-                            _dbg(f"Удален старый лог рассылки: {filename}")
-                    except Exception as e:
-                        _dbg(f"Ошибка при удалении {filename}: {e}")
-
-    except Exception as e:
-        _dbg(f"Ошибка при очистке временных файлов: {e}")
-
-# --- Debug helper ---
-def _dbg(msg: str):
-    """Append diagnostic line to ~/Desktop/tgflow_debug.log (best-effort)."""
-    try:
-        log_path = pathlib.Path.home() / 'Desktop' / 'tgflow_debug.log'
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open('a', encoding='utf-8') as _f:
-            ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            _f.write(f"{ts} | {msg}\n")
-    except Exception:
-        pass
 
 def apply_global_theme(app):
     qss = """
@@ -4024,7 +2890,6 @@ def apply_global_theme(app):
 
 if __name__ == '__main__':
     # Очищаем временные файлы при запуске
-    cleanup_temp_files()
 
     app = QApplication(sys.argv)
     try:

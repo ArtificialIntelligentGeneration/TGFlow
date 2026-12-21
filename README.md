@@ -1,103 +1,40 @@
 # TGFlow
 
-TGFlow is a cross-platform desktop application for operator-controlled Telegram workflow automation. It combines a PyQt6 interface with an async Pyrogram/MTProto backend, local-first storage, recipient checks, dry-run mode, and detailed execution logs.
+TGFlow is a PyQt6 desktop application for operator-controlled Telegram workflows with local TDLib sessions, message templates, chat selection, scheduled delivery and dry-run support in the main broadcast tab.
 
-The repository is kept as a portfolio example of Python desktop engineering, async queue orchestration, Telegram client automation, and safety-first operator tooling.
+## Quick start
 
-## Highlights
-
-- Multi-account orchestration through async worker queues.
-- PyQt6 desktop UI with account management, campaign controls, and chat selection.
-- MTProto integration via Pyrogram for Telegram dialogs, groups, and channels.
-- Dry-run mode and recipient preflight checks before any real send action.
-- Adaptive rate limiting, randomized delays, and FloodWait handling.
-- HTML-to-MarkdownV2 message preparation and media optimization.
-- Local-only user data: sessions, templates, and logs stay on the operator machine.
-- Unit tests for core flows; live Telegram tests are opt-in and disabled by default.
-- PyInstaller specs for macOS and Windows desktop builds.
-
-## Architecture
-
-```text
-PyQt6 UI
-  -> campaign/account state
-  -> async BroadcastManager
-  -> per-account worker pool
-  -> Pyrogram clients
-  -> local logs and operator-visible results
-```
-
-Core design decisions:
-
-- The UI never blocks on network work; long-running Telegram operations run in async workers.
-- Accounts are treated as resources in a pool. If one account is rate-limited or unavailable, work can be paused or moved without losing task state.
-- Risky actions are explicit. Operators can inspect recipients and run a dry-run before a real campaign.
-- Runtime artifacts such as sessions, logs, and templates are stored outside the repository and ignored by Git.
-
-## Repository Structure
-
-```text
-main.py                 # application entry point
-app/                    # UI and application modules
-scripts/                # local message templates, ignored in runtime setups
-tests/                  # unit and opt-in live tests
-tgflow.spec             # macOS PyInstaller build
-tgflow_win.spec         # Windows PyInstaller build
-requirements.txt        # Python dependencies
-```
-
-## Quick Start
+Use CPython 3.11 or newer on a platform supported by the pinned `tdjson` wheel. A source installation on Apple Silicon requires macOS 14.4 or later because of the pinned Qt frameworks, plus a compatible CPython build. The local macOS bundle built with Homebrew CPython 3.13 contains interpreter extensions declaring macOS 26.0 as their minimum; its minimum is therefore macOS 26.0. Windows x64 and Linux x64/ARM64 wheels are available but have not been tested with this application.
 
 ```bash
 python3 -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+source venv/bin/activate
 pip install -r requirements.txt
 python main.py
 ```
 
-## Testing
+On Windows activate `venv\Scripts\activate` before installation.
 
-Unit tests:
+Under Accounts, enter your Telegram API ID and API hash from [my.telegram.org](https://my.telegram.org). Choose phone authentication or QR. For QR, use Telegram on your phone and open Settings → Devices → Link Desktop Device. Enter your two-step verification password if Telegram requires it.
 
-```bash
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-```
+Existing TGFlow accounts require a fresh authorization. Select the account and choose **Повторно подключить выбранный аккаунт**. Previous session files are retained. Keep your operating system's credential store available. New authorization cannot be restored if its database encryption key is lost.
 
-Live Telegram integration tests require real accounts/sessions and are disabled by default:
+## Local data
 
-```bash
-TGFLOW_RUN_LIVE_TESTS=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
-```
+The default application data directory is `~/Library/Application Support/TGFlow` on macOS, the application directory returned by `appdirs` on other platforms. `TGFLOW_DATA_DIR` can select an isolated directory for tests. Keep this directory private. A new session requires access to the operating system credential store.
 
-## Build
+Use History → **Продолжить очередь** to continue a saved queue. Review uncertain deliveries in Telegram before creating another queue for those recipients. An account with a Telegram restriction requires manual resolution of that restriction. Historic queue files from the old application remain available locally.
+
+## Tests and build
 
 ```bash
-pyinstaller tgflow.spec       # macOS
-pyinstaller tgflow_win.spec   # Windows
+TGFLOW_DATA_DIR="$(mktemp -d)" python -m unittest discover -s tests -p 'test_*.py' -v
+pip install pyinstaller==6.22.3
+pyinstaller tgflow_dist.spec
 ```
 
-The packaged `.app` / `.exe` is written to `dist/`.
+Tests use synthetic data and exercise TDLib locally before account authorization. The distribution contains no user sessions. macOS builds produce `dist/TGFlow.app`; Windows/Linux use the corresponding native PyInstaller host. No Windows or Linux build has been validated here.
 
-## Local Data
+## Responsible use
 
-Runtime data is stored in the user's application directory rather than in the repository:
-
-- macOS: `~/Library/Application Support/TGFlow`
-- Windows: `%APPDATA%\TGFlow`
-
-Typical runtime files:
-
-- `accounts.json` - saved account metadata
-- `broadcast_logs/` - execution reports
-- `scripts/` - local message templates
-- `sessions/` - Pyrogram session files
-
-These paths are excluded from version control.
-
-## Responsible Use
-
-TGFlow is an operator tool. It is designed around explicit setup, local ownership, preflight checks, logs, and manual responsibility for Telegram rules and recipient consent.
-
-## License
-
-All rights reserved. Portfolio review and educational reading are welcome; reuse requires written permission.
+Use TGFlow only for authorized communication and respect Telegram's restrictions and recipient preferences. Sending stops for accounts reporting PEER_FLOOD. FLOOD_WAIT pauses eligibility until Telegram's required waiting time has elapsed. No automatic retry of an uncertain delivery is performed.
