@@ -64,3 +64,9 @@ UserIcon.iconset/
 # Misc
 ГОТОВО. НА ОТПРАВКУ/
 tdata_sessions/
+
+tdlib/
+broadcast_states/
+tgflow_crm.db*
+crm_databases/
+crm_db_state.json

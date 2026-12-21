@@ -2,10 +2,9 @@
 
 import sys
 import os
+import sysconfig
+from packaging.version import Version
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
-
-# Personal build of the app with bundled user data
 
 # Определяем иконку для сборки
 def find_icon():
@@ -30,36 +29,22 @@ if app_icon:
 else:
     print("Иконка не найдена, приложение будет без иконки")
 
-block_cipher = None
-
-hiddenimports = collect_submodules('PyQt6')
+hiddenimports = ['tdjson.tdjson_ext', 'keyring.backends.macOS', 'keyring.backends.Windows', 'keyring.backends.SecretService']
 
 a = Analysis(
     ['main.py'],
     pathex=[str(Path.cwd())],
     binaries=[],
-    datas=[
-        ('templates', 'templates'),
-        # Do NOT bundle user data or sessions by default
-        # ('scripts', 'scripts'),
-        # ('sessions', 'sessions'),
-        # ('broadcast_logs', 'broadcast_logs'),
-        # ('accounts.json', '.'),
-        # ('settings.ini', '.'),
-        # ('auth.log', '.'),
-    ],
+    datas=[('resources/icon.icns', 'resources')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
@@ -72,14 +57,12 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,  # windowed
-    bundle=True,
     icon=app_icon,
 )
 
 coll = COLLECT(
     exe,
     a.binaries,
-    a.zipfiles,
     a.datas,
     strip=False,
     upx=False,
@@ -88,9 +71,13 @@ coll = COLLECT(
 )
 
 # Final macOS bundle – creates a proper .app with Contents/Info.plist
-app = BUNDLE(
-    coll,
-    name='TGFlow.app',
-    icon=app_icon,
-    bundle_identifier='com.aig.tgflow',
-) 
+if sys.platform == 'darwin':
+    python_target = sysconfig.get_config_var('MACOSX_DEPLOYMENT_TARGET') or '14.4'
+    minimum = max(Version('14.4'), Version(str(python_target)))
+    app = BUNDLE(
+        coll,
+        name='TGFlow.app',
+        icon=app_icon,
+        bundle_identifier='com.aig.tgflow',
+        info_plist={'LSMinimumSystemVersion': f'{minimum.major}.{minimum.minor}.{minimum.micro}'},
+    )

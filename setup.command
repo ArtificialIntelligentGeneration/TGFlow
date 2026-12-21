@@ -1,23 +1,27 @@
 #!/bin/bash
+set -e
 
-# Создаем папку на рабочем столе
-DESKTOP_DIR="$HOME/Desktop/Telegram Sender"
-mkdir -p "$DESKTOP_DIR"
-
-# Копируем все необходимые файлы
-cp main.py "$DESKTOP_DIR/"
-cp requirements.txt "$DESKTOP_DIR/"
-cp -r sessions "$DESKTOP_DIR/"
-
-# Создаем скрипт запуска
-cat > "$DESKTOP_DIR/Start.command" << 'EOL'
-#!/bin/bash
 cd "$(dirname "$0")"
-python main.py
-EOL
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PYTHONNOUSERSITE=1
 
-# Делаем скрипт запуска исполняемым
-chmod +x "$DESKTOP_DIR/Start.command"
+if [ ! -d venv ]; then
+    for candidate in python3.13 python3.12 python3.11 python3; do
+        if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+            "$candidate" -m venv venv
+            break
+        fi
+    done
+fi
 
-echo "Приложение установлено на рабочем столе в папке 'Telegram Sender'"
-echo "Для запуска дважды кликните по файлу 'Start.command'" 
+if [ ! -x venv/bin/python ] || ! venv/bin/python -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    echo 'Python 3.11 or newer is required. Use a supported virtual environment.'
+    exit 1
+fi
+
+if ! venv/bin/python -c 'import platform, sys; sys.exit(sys.platform == "darwin" and tuple(map(int, platform.mac_ver()[0].split(".")[:2])) < (14, 4))'; then
+    echo 'The pinned Qt runtime requires macOS 14.4 or newer.'
+    exit 1
+fi
+
+venv/bin/python -m pip install -r requirements.txt

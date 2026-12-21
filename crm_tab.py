@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pyrogram import Client
+from tdlib_client import AsyncClient as Client, account_api_hash, client_for_account
 
 from app_paths import user_file
 from database_manager import (
@@ -87,7 +87,7 @@ class ParsingWorker(QThread):
 
         session_name = self.account_data.get('session_name')
         api_id = self.account_data.get('api_id')
-        api_hash = self.account_data.get('api_hash')
+        api_hash = account_api_hash(self.account_data)
 
         if not session_name or not api_id or not api_hash:
             return 0, 'Неполные данные аккаунта для парсинга'
@@ -95,7 +95,7 @@ class ParsingWorker(QThread):
         session_path = Path(str(session_name))
         session_path.parent.mkdir(parents=True, exist_ok=True)
 
-        client = Client(str(session_path), int(api_id), str(api_hash))
+        client = client_for_account(self.account_data, asynchronous=True)
 
         try:
             await client.start()
@@ -577,7 +577,7 @@ class CRMTab(QWidget):
                 continue
             session_name = acc.get('session_name')
             api_id = acc.get('api_id')
-            api_hash = acc.get('api_hash')
+            api_hash = account_api_hash(acc)
             name = acc.get('name') or 'Без имени'
             phone = acc.get('phone') or ''
 

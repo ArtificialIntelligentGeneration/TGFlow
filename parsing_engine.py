@@ -1,13 +1,14 @@
+from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Optional, Set
 from urllib.parse import urlparse
 
-from pyrogram import Client, enums
-from pyrogram.errors import RPCError
-from pyrogram.types import User
+from tdlib_client import AsyncClient as Client, enums, RPCError, User
+from typing import TYPE_CHECKING
 
-from database_manager import DatabaseManager
+if TYPE_CHECKING:
+    from database_manager import DatabaseManager
 
 
 class ParsingEngineError(RuntimeError):
@@ -90,15 +91,9 @@ class ParsingEngine:
         if not normalized:
             raise ParsingEngineError('Пустая ссылка/идентификатор чата', partial_count=0)
 
-        # For invite links we may need to join first.
         if normalized.startswith('https://t.me/joinchat/') or normalized.startswith('https://t.me/+'):
-            try:
-                join_result = await self.client.join_chat(normalized)
-                return join_result, normalized
-            except Exception as join_err:
-                self.logger.warning(f'join_chat failed for invite {normalized}: {join_err}')
-                chat = await self.client.get_chat(normalized)
-                return chat, normalized
+            chat = await self.client.join_chat(normalized)
+            return chat, normalized
 
         chat = await self.client.get_chat(normalized)
         return chat, normalized
@@ -287,7 +282,7 @@ class ParsingEngine:
             administrators_filter = getattr(chat_members_filter, 'ADMINISTRATORS', None) if chat_members_filter else None
 
             if administrators_filter is None:
-                self.logger.warning('ChatMembersFilter.ADMINISTRATORS is unavailable in this Pyrogram version')
+                self.logger.warning('ChatMembersFilter.ADMINISTRATORS is unavailable in this TDLib adapter')
                 return admin_ids
 
             async for member in self.client.get_chat_members(chat_id, filter=administrators_filter):

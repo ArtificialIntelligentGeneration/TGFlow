@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from pyrogram import enums
+from tdlib_client import enums
 
 from parsing_engine import ParsingEngine
 
@@ -142,15 +142,14 @@ class TestParsingEngineAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.join_calls, ["https://t.me/+ABC"])
         self.assertEqual(client.get_chat_calls, [])
 
-    async def test_resolve_chat_invite_fallback_to_get_chat(self):
+    async def test_resolve_chat_invite_failure_does_not_search_username(self):
         client = FakeClient(join_error=RuntimeError("join failed"))
         engine = ParsingEngine(client, FakeDB())
 
-        chat, normalized = await engine._resolve_chat("https://t.me/+ABC")
-        self.assertEqual(chat.id, -100777)
-        self.assertEqual(normalized, "https://t.me/+ABC")
+        with self.assertRaisesRegex(RuntimeError, "join failed"):
+            await engine._resolve_chat("https://t.me/+ABC")
         self.assertEqual(client.join_calls, ["https://t.me/+ABC"])
-        self.assertEqual(client.get_chat_calls, ["https://t.me/+ABC"])
+        self.assertEqual(client.get_chat_calls, [])
 
     async def test_basic_parsing_filters_members_and_logs_session(self):
         admin_status = getattr(enums.ChatMemberStatus, "ADMINISTRATOR", None)

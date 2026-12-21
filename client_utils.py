@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Union
 
 try:
-    from pyrogram.enums import ChatType
+    from tdlib_client import ChatType
 except Exception:
     ChatType = None  # type: ignore
 
@@ -34,7 +34,7 @@ def normalize_recipient(value: str) -> str:
         return '-' + s[1:] if not s.startswith('-') else s
     # If the remaining string is all digits (e.g., -100123 handled above)
     if s.isdigit():
-        return s if s.startswith('-') else '-' + s
+        return s
 
     # Username: ensure single leading '@'
     return f"@{s}" if s else ""

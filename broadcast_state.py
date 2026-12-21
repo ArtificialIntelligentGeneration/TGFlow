@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Set, Tuple, Optional
 from datetime import datetime
 
-from app_paths import USER_DATA_DIR
+from app_paths import USER_DATA_DIR, atomic_json
 
 
 class BroadcastState:
@@ -26,7 +26,7 @@ class BroadcastState:
             message: Message being sent
         """
         self.session_id = session_id
-        self.accounts_info = accounts_info
+        self.accounts_info = [{k: v for k, v in account.items() if k not in ('api_hash', 'api_id', 'phone')} for account in accounts_info]
         self.message = message
         self.start_time = time.time()
 
@@ -34,12 +34,43 @@ class BroadcastState:
         self.sent_messages: Set[Tuple[str, str]] = set()  # (account_name, recipient) pairs
         self.failed_accounts: Set[str] = set()
         self.wave_progress: Dict[str, int] = {}  # account_name -> last_completed_wave_index
+        self.attempted_messages = set()
+        self.options = {}
         self.total_sent = 0
         self.total_failed = 0
 
         # Session metadata
         self.last_update = time.time()
-        self.version = "1.0"
+        self.version = "2.0"
+
+    def is_attempted(self, account_name, recipient):
+        key = (account_name, str(recipient))
+        return key in self.attempted_messages or key in self.sent_messages
+
+    def get_unattempted_messages(self, account_name, recipients):
+        return [recipient for recipient in recipients if not self.is_attempted(account_name, recipient)]
+
+    def begin_attempt(self, account_name, recipient):
+        key = (account_name, str(recipient))
+        if key in self.attempted_messages or key in self.sent_messages:
+            return False
+        self.attempted_messages.add(key)
+        try:
+            self.save()
+        except Exception:
+            self.attempted_messages.remove(key)
+            raise
+        return True
+
+    def release_rejected_attempt(self, account_name, recipient):
+        key = (account_name, str(recipient))
+        if key in self.attempted_messages and key not in self.sent_messages:
+            self.attempted_messages.remove(key)
+            try:
+                self.save()
+            except Exception:
+                self.attempted_messages.add(key)
+                raise
 
     def mark_message_sent(self, account_name: str, recipient: str, wave_idx: int):
         """Mark a message as successfully sent.
@@ -49,6 +80,9 @@ class BroadcastState:
             recipient: Recipient identifier
             wave_idx: Wave index (0-based)
         """
+        recipient = str(recipient)
+        if (account_name, recipient) in self.sent_messages:
+            return
         self.sent_messages.add((account_name, recipient))
         self.wave_progress[account_name] = max(self.wave_progress.get(account_name, -1), wave_idx)
         self.total_sent += 1
@@ -148,6 +182,8 @@ class BroadcastState:
             'message': self.message,
             'start_time': self.start_time,
             'sent_messages': list(self.sent_messages),
+            'attempted_messages': list(self.attempted_messages),
+            'options': self.options,
             'failed_accounts': list(self.failed_accounts),
             'wave_progress': self.wave_progress,
             'total_sent': self.total_sent,
@@ -157,8 +193,7 @@ class BroadcastState:
         }
 
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
-                json.dump(state_data, f, indent=2, ensure_ascii=False)
+            atomic_json(filepath, state_data)
         except Exception as e:
             print(f"Error saving broadcast state: {e}")
             raise
@@ -186,7 +221,7 @@ class BroadcastState:
                 state_data = json.load(f)
 
             # Validate version
-            if state_data.get('version') != '1.0':
+            if state_data.get('version') not in ('1.0', '2.0'):
                 print(f"Unsupported state version: {state_data.get('version')}")
                 return None
 
@@ -200,6 +235,8 @@ class BroadcastState:
             # Restore state
             instance.start_time = state_data['start_time']
             instance.sent_messages = set(tuple(msg) for msg in state_data['sent_messages'])
+            instance.attempted_messages = {tuple(msg) for msg in state_data.get('attempted_messages', state_data['sent_messages'])}
+            instance.options = state_data.get('options', {})
             instance.failed_accounts = set(state_data['failed_accounts'])
             instance.wave_progress = state_data['wave_progress']
             instance.total_sent = state_data['total_sent']
@@ -229,8 +266,7 @@ class BroadcastState:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     data = json.load(f)
 
-                # Check if session is recent (not older than 24 hours)
-                if time.time() - data.get('last_update', 0) > 24 * 3600:
+                if data.get('version') != '2.0' or not data.get('options'):
                     continue
 
                 candidates.append({

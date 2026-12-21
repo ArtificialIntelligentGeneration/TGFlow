@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 set -e
 
-# ─── Определяем вариант сборки ─────────────────────────────────────────────
-# Если скрипт запускают с аргументом "personal", собираем TGFlow со всеми
-# пользовательскими данными (scripts, sessions …). Иначе – чистую TGFlow.
+APP_NAME="TGFlow"
+DMG_NAME="TGFlow"
+SPEC_FILE="tgflow_dist.spec"
 
-VARIANT="${1:-clean}"
-
-if [ "$VARIANT" = "personal" ]; then
-  APP_NAME="TGFlow"
-  DMG_NAME="TGFlow_Personal"
-  SPEC_FILE="tgflow.spec"
-else
-  APP_NAME="TGFlow"
-  DMG_NAME="TGFlow"
-  SPEC_FILE="tgflow_dist.spec"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+PY_VERSION="${PYTHON:-}"
+if [ -z "$PY_VERSION" ]; then
+  for candidate in python3.13 python3.12 python3.11 python3; do
+    if command -v "$candidate" >/dev/null && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+      PY_VERSION="$candidate"
+      break
+    fi
+  done
 fi
-
-PY_VERSION="python3"
+if [ -z "$PY_VERSION" ] || ! "$PY_VERSION" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+  echo 'Set PYTHON to a Python 3.11+ interpreter.'
+  exit 1
+fi
+if ! "$PY_VERSION" -c 'import platform, sys; sys.exit(sys.platform == "darwin" and tuple(map(int, platform.mac_ver()[0].split(".")[:2])) < (14, 4))'; then
+  echo 'The pinned Qt runtime requires macOS 14.4 or newer.'
+  exit 1
+fi
 VENV_DIR="venv_build"
 
 # 1. Создаём виртуальное окружение
-$PY_VERSION -m venv "$VENV_DIR"
+"$PY_VERSION" -m venv "$VENV_DIR"
 source "$VENV_DIR/bin/activate"
 
 # 2. Ставим зависимости
 pip install --upgrade pip
-pip install -r requirements.txt pyinstaller
+pip install -r requirements.txt pyinstaller==6.22.3
 
 # 3. Подготавливаем иконку для сборки
 mkdir -p resources
